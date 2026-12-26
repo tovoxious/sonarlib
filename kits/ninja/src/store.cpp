@@ -8,7 +8,7 @@
 //   the nodes: a count, then each node's 18 words;
 //   a chunk model: the joint count and the view joint, the terms, the values, the strips, the end state, the sections,
 //     the vertices, the parts, the indices and the joint maps, each list a count and then its records, and a rounded
-//     model's parts' shares;
+//     model's parts' shares and coats;
 //   a Ginja model: the snapshots, the three runs' visits, the visit sections, the sections, then the 12 layouts, each
 //     its vertex and index counts, its vertices' words and its indices.
 // Each record's fields are listed in put() below, in their order; what the compile derives again is not written: the
@@ -20,6 +20,7 @@
 
 #include <sonar/base/memory.hpp>
 
+#include <cmath>
 #include <cstring>
 
 namespace sonar::ninja {
@@ -377,8 +378,7 @@ void get(In& in, Section& s, uint32_t& bad) {
         *v = in.u32();
     bad |= path >= static_cast<uint32_t>(Path::ignored) || s.wrap_s > 2 || s.wrap_t > 2 || pad != 0 ||
            (s.blend & ~blend_bits) != 0 || s.texture < -1 || s.texture > static_cast<int32_t>(texture_limit) ||
-           (s.bits & ~section_state_bits) != 0 || s.strip_count == 0 || s.index_count % 3 != 0 ||
-           s.joint_count > section_joint_limit;
+           (s.bits & ~section_state_bits) != 0 || s.index_count % 3 != 0 || s.joint_count > section_joint_limit;
 }
 
 void put(Out& o, const Vertex& v) {
@@ -650,6 +650,11 @@ void put_model(Out& o, const sl_ninja_model& m, uint32_t size) {
             o.u32(s.term);
             o.f32(s.coefficient);
         }
+        o.count(m.coats.size());
+        for (const Coat& c : m.coats) {
+            o.u32(c.of);
+            o.f32(c.tile);
+        }
     }
 }
 
@@ -734,11 +739,18 @@ bool check_chunk(const sl_ninja_model& m) {
     if (m.end.node >= nodes || m.end.section != -1 || (m.end.texture_node != none && m.end.texture_node >= nodes) ||
         m.end.header.list != none || !listed(m.end))
         return false;
+    if (m.coats.size() > sections)
+        return false;
+    const auto first_coat = static_cast<uint32_t>(sections - m.coats.size());
+    for (const Coat& c : m.coats)
+        if (c.of >= first_coat || (m.sections[c.of].bits & strip_cpu) || !(c.tile > 0.0f) || !std::isfinite(c.tile))
+            return false;
     uint64_t next_strip = 0, vertex = 0, index = 0, joint = 0, part = 0;
     uint32_t triangles = 0, cpu = 0, termed = 0;
     for (uint32_t k = 0; k < sections; ++k) {
         const Section& s = m.sections[k];
-        if (s.node >= nodes || s.first_strip < next_strip ||
+        if ((s.strip_count == 0) != (k >= first_coat) || (k >= first_coat && (s.bits & strip_cpu)) || s.node >= nodes ||
+            s.first_strip < next_strip ||
             (static_cast<uint64_t>(s.first_strip) < strips && s.texture_node != m.strips[s.first_strip].texture_node) ||
             static_cast<uint64_t>(s.first_strip) + s.strip_count > strips || s.first_vertex != vertex ||
             s.first_index != index || s.first_joint != joint)
@@ -930,6 +942,10 @@ bool read_body(In& in, sl_ninja_model& m) {
         in.list(m.shares, 8, [&](Share& s) {
             s.term = in.u32();
             s.coefficient = in.f32();
+        });
+        in.list(m.coats, 8, [&](Coat& c) {
+            c.of = in.u32();
+            c.tile = in.f32();
         });
         if (!in.ok() || !check_shares(m))
             return false;

@@ -359,6 +359,15 @@ uint32_t float_word(float f) {
     return u;
 }
 
+// The fur at one new point: how long, and which way it stands and leans.
+struct Hair {
+    double share = 0.0;
+    Point out, lay;
+};
+constexpr double hair_stand = 0.8;   // how far out a hair's tip is, of its length
+constexpr double least_share = 0.03; // less is no fur
+constexpr double thin_share = 0.2;   // below it the hairs thin out
+
 // The parts of one new point: its corners' parts summed joint by joint.
 struct JointSum {
     uint32_t joint;
@@ -375,7 +384,7 @@ class Rounder {
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
         if (failed_ || !weld() || !gather_faces())
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
-        if (!find_pieces() || !shape() || !add_linings() || !add_pieces() || !write())
+        if (!find_pieces() || !shape() || !comb() || !add_linings() || !add_pieces() || !write())
             return invalid_ ? Smoothed::invalid : Smoothed::out_of_memory;
         return Smoothed::done;
     }
@@ -881,6 +890,48 @@ class Rounder {
         return true;
     }
 
+    // How long the fur is at each new point and which way it stands and lies, in the rest pose; the faces it grows on
+    // are those there are now.
+    bool comb() {
+        const sl_ninja_smooth_fur* fur = o_.fur;
+        if (!fur)
+            return true;
+        Vector<double> given;
+        if (!given.resize(corners_.size(), -1.0) || !hairs_.resize(weights_.rows()))
+            return false;
+        for (uint32_t i = 0; i < fur->hair_count; ++i) {
+            const sl_ninja_smooth_hair& h = fur->hairs[i];
+            if (h.corner >= corners_.size() || given[h.corner] >= 0.0)
+                return refuse();
+            given[h.corner] = double{h.share};
+        }
+        furred_faces_ = out_faces_.size();
+        for (const Face& f : out_faces_)
+            for (int k = 0; k < 3; ++k)
+                for (int c = 0; c < 3; ++c)
+                    hairs_[f.points[k]].out.at[c] += normals_[f.normals[k]].at[c];
+        for (uint32_t p = 0; p < hairs_.size(); ++p) {
+            Hair& h = hairs_[p];
+            for (uint32_t i = weights_.starts[p]; i < weights_.starts[p + 1]; ++i)
+                h.share += weights_.entries[i].weight * std::max(given[weights_.entries[i].column], 0.0);
+            h.share = std::clamp(h.share, 0.0, 1.0);
+            make_unit(h.out);
+            double along = 0.0, length = 0.0;
+            for (int c = 0; c < 3; ++c)
+                along += double{fur->lay[c]} * h.out.at[c];
+            for (int c = 0; c < 3; ++c) {
+                h.lay.at[c] = double{fur->lay[c]} - along * h.out.at[c];
+                length += h.lay.at[c] * h.lay.at[c];
+            }
+            // Where the lay points nearly out of the surface it says little, and the hair stands.
+            const double whole = std::sqrt(double{fur->lay[0]} * fur->lay[0] + double{fur->lay[1]} * fur->lay[1] +
+                                           double{fur->lay[2]} * fur->lay[2]);
+            for (double& c : h.lay.at)
+                c = whole > 0.0 ? c / std::max(std::sqrt(length), 0.32 * whole) : 0.0;
+        }
+        return true;
+    }
+
     // The surfaces' linings: each new point again, further in along its normal by the least change of its weights that
     // puts it there, as add_other's, and the faces turned over.
     bool add_linings() {
@@ -1227,6 +1278,89 @@ class Rounder {
         return value;
     }
 
+    // Section at's coat of fur, a section of its own after the others: its faces again in each layer, further out along
+    // the hair, a vertex's alpha its layer's height, or 1 where nothing grows.
+    bool add_coat(uint32_t at, Vector<Vertex>& vertices, Vector<Part>& parts, Vector<uint32_t>& indices,
+                  Vector<uint32_t>& maps, Vector<uint32_t>& local, Vector<Section>& sections, Vector<Coat>& coats,
+                  uint32_t& termed) {
+        const sl_ninja_smooth_fur& fur = *o_.fur;
+        const Section& from = m_.sections[at];
+        if (!rounds(from) || (from.path != Path::textured && from.path != Path::color_textured))
+            return true;
+        Section s = from;
+        s.first_strip = static_cast<uint32_t>(m_.strips.size());
+        s.first_vertex = static_cast<uint32_t>(vertices.size());
+        s.first_index = static_cast<uint32_t>(indices.size());
+        s.first_joint = static_cast<uint32_t>(maps.size());
+        s.strip_count = s.vertex_count = s.index_count = 0;
+        const bool normal = needs_normal(from.path, from.bits);
+        for (uint32_t layer = 1; layer <= fur.layers; ++layer) {
+            const double t = double{static_cast<float>(layer)} / fur.layers, lean = std::pow(t, 1.4);
+            HashMap<OutKey, uint32_t> made;
+            for (size_t n = 0; n < furred_faces_; ++n) {
+                const Face& f = out_faces_[n];
+                if (f.section != at ||
+                    (hairs_[f.points[0]].share < least_share && hairs_[f.points[1]].share < least_share &&
+                     hairs_[f.points[2]].share < least_share))
+                    continue;
+                for (int k = 0; k < 3; ++k) {
+                    const Hair& hair = hairs_[f.points[k]];
+                    Vertex v;
+                    for (int c = 0; c < 3; ++c)
+                        v.colour[c] = static_cast<uint8_t>(f.colour[k][c] + 0.5f);
+                    // Towards a bare corner the hairs thin out.
+                    const double height = std::min(t + std::max(1.0 - hair.share / thin_share, 0.0), 1.0);
+                    v.colour[3] = static_cast<uint8_t>(height * 255.0 + 0.5);
+                    std::memcpy(v.uv, f.uv[k], sizeof v.uv);
+                    uint32_t colour;
+                    std::memcpy(&colour, v.colour, sizeof colour);
+                    const auto found = made.try_emplace(
+                        OutKey{f.points[k], f.normals[k], colour, float_word(v.uv[0]), float_word(v.uv[1])},
+                        s.vertex_count);
+                    if (!found.value)
+                        return false;
+                    if (found.inserted) {
+                        v.value = value_of(f.points[k]);
+                        v.first_part = static_cast<uint32_t>(parts.size());
+                        if (!point_parts(f.points[k], f.normals[k], normal, parts))
+                            return false;
+                        v.part_count = static_cast<uint32_t>(parts.size()) - v.first_part;
+                        double by[3];
+                        for (int c = 0; c < 3; ++c)
+                            by[c] = double{fur.length} * hair.share *
+                                    (hair_stand * t * hair.out.at[c] + lean * hair.lay.at[c]);
+                        for (uint32_t p = v.first_part; p < parts.size(); ++p) {
+                            sl_mat34 inverse;
+                            double own[3] = {};
+                            if (invert(rest_[parts[p].joint], inverse))
+                                rotate(inverse, by, own);
+                            for (int c = 0; c < 3; ++c)
+                                parts[p].position[c] += static_cast<float>(own[c]);
+                            if (local[parts[p].joint] == none) {
+                                local[parts[p].joint] = 0;
+                                if (!maps.push_back(parts[p].joint))
+                                    return false;
+                            }
+                        }
+                        termed += rigid(parts.data(), v) ? 0u : 1u;
+                        if (!vertices.push_back(v))
+                            return false;
+                        ++s.vertex_count;
+                    }
+                    if (!indices.push_back(*found.value))
+                        return false;
+                    ++s.index_count;
+                }
+            }
+        }
+        s.joint_count = static_cast<uint32_t>(maps.size()) - s.first_joint;
+        for (uint32_t i = s.first_joint; i < maps.size(); ++i)
+            local[maps[i]] = none;
+        if (s.joint_count > section_joint_limit)
+            too_many_joints_ = true;
+        return s.index_count == 0 || (sections.push_back(s) && coats.push_back(Coat{at, fur.tile}));
+    }
+
     bool write() {
         Vector<Vertex> vertices;
         Vector<Part> parts;
@@ -1317,15 +1451,21 @@ class Rounder {
             if (s.joint_count > section_joint_limit)
                 too_many_joints_ = true;
         }
+        Vector<Coat> coats;
+        for (uint32_t at = 0; o_.fur && !too_many_joints_ && at < m_.sections.size(); ++at)
+            if (!add_coat(at, vertices, parts, indices, maps, local, sections, coats, termed))
+                return false;
         if (too_many_joints_)
             return true;
         m_.sections.swap(sections);
+        m_.coats.swap(coats);
         m_.vertices.swap(vertices);
         m_.parts.swap(parts);
         m_.indices.swap(indices);
         m_.joint_maps.swap(maps);
         m_.share_starts.swap(share_starts_);
         m_.shares.swap(shares_);
+        m_.counts.sections = static_cast<uint32_t>(m_.sections.size());
         m_.counts.vertices = static_cast<uint32_t>(m_.vertices.size());
         m_.counts.triangles = static_cast<uint32_t>(m_.indices.size() / 3);
         m_.counts.term_vertices = termed;
@@ -1339,6 +1479,13 @@ class Rounder {
             key = hash_combine(hash_combine(key, o_.linings[i].corner), float_word(o_.linings[i].depth));
             for (float c : o_.linings[i].facing)
                 key = hash_combine(key, float_word(c));
+        }
+        if (const sl_ninja_smooth_fur* fur = o_.fur) {
+            key = hash_combine(hash_combine(key, float_word(fur->length)), fur->layers);
+            for (float c : {fur->tile, fur->lay[0], fur->lay[1], fur->lay[2]})
+                key = hash_combine(key, float_word(c));
+            for (uint32_t i = 0; i < fur->hair_count; ++i)
+                key = hash_combine(hash_combine(key, fur->hairs[i].corner), float_word(fur->hairs[i].share));
         }
         for (uint32_t i = 0; i < o_.move_count; ++i) {
             key = hash_combine(key, o_.moves[i].corner);
@@ -1381,7 +1528,9 @@ class Rounder {
     Matrix weights_;
     Vector<Point> normals_;
     Vector<JointSum> sums_;
-    Vector<Share> shares_; // per new part, by share_starts_
+    Vector<Hair> hairs_;      // per new point of the surface, with fur
+    size_t furred_faces_ = 0; // of the new faces, the first ones
+    Vector<Share> shares_;    // per new part, by share_starts_
     Vector<uint32_t> share_starts_;
     Vector<uint32_t> share_at_; // per write: its share in the part being made, or none
     Vector<uint32_t> chain_;

@@ -1508,6 +1508,15 @@ sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t 
             !std::isfinite(smooth->linings[i].facing[0]) || !std::isfinite(smooth->linings[i].facing[1]) ||
             !std::isfinite(smooth->linings[i].facing[2]))
             return SL_ERROR_INVALID_ARGUMENT;
+    if (const sl_ninja_smooth_fur* fur = smooth->fur) {
+        if (!(fur->length > 0.0f) || !std::isfinite(fur->length) || fur->layers < 1 || fur->layers > 32 ||
+            !(fur->tile > 0.0f) || !std::isfinite(fur->tile) || !std::isfinite(fur->lay[0]) ||
+            !std::isfinite(fur->lay[1]) || !std::isfinite(fur->lay[2]) || !fur->hairs || fur->hair_count == 0)
+            return SL_ERROR_INVALID_ARGUMENT;
+        for (uint32_t i = 0; i < fur->hair_count; ++i)
+            if (!(fur->hairs[i].share >= 0.0f) || !(fur->hairs[i].share <= 1.0f))
+                return SL_ERROR_INVALID_ARGUMENT;
+    }
     for (uint32_t i = 0; i < smooth->move_count; ++i)
         for (float c : smooth->moves[i].by)
             if (!std::isfinite(c))

@@ -117,7 +117,7 @@ TEST_CASE("kit ninja: the store writes a model with no lists as these bytes") {
         0x4C,
         0x4E,
         0x4D,
-        0x05,
+        0x06,
         0x00,
         0x00,
         0x00,
@@ -496,10 +496,10 @@ TEST_CASE("kit ninja: the store writes the square and the tree as bytes of these
         uint64_t hash;
     };
     // A change to any of these is a change to the format or to the compile: bump compile_version (compile.hpp).
-    static const Expect square[] = {{"square", SL_NINJA_COMPILE_MODEL, 952, 0xeb7c07d6f10b8b84ull}};
-    static const Expect tree[] = {{"tree", 0, 848, 0xae46f1e8a11403d2ull},
-                                  {"tree motion", SL_NINJA_COMPILE_MOTION, 848, 0x25651524d7302bcdull},
-                                  {"tree all nodes", SL_NINJA_COMPILE_ALL_NODES, 1460, 0x9da1cbc0a8cdc36cull}};
+    static const Expect square[] = {{"square", SL_NINJA_COMPILE_MODEL, 952, 0x20b0c2d3a2dbc287ull}};
+    static const Expect tree[] = {{"tree", 0, 848, 0xe49e621c5576e271ull},
+                                  {"tree motion", SL_NINJA_COMPILE_MOTION, 848, 0x13c4813f914a1d76ull},
+                                  {"tree all nodes", SL_NINJA_COMPILE_ALL_NODES, 1460, 0x47db717a24275aa7ull}};
     const auto check = [](const Expect& e, const sl_ninja_model* model) {
         const std::vector<uint8_t> bytes = bytes_of(model);
         const bool same = bytes.size() == e.size && fnv(bytes) == e.hash;

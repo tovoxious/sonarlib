@@ -29,7 +29,7 @@ constexpr uint32_t compile_flags = SL_NINJA_COMPILE_MOTION | SL_NINJA_COMPILE_MO
 
 // sl_ninja_compile_version: one more whenever a compile of the same tree would make another model (its data, key or
 // counts), or the store (store.cpp) would write other bytes, so that the bytes of an earlier kit are compiled again.
-constexpr uint32_t compile_version = 5; // 5: where in its lists each strip's state was read (sl_ninja_list_write)
+constexpr uint32_t compile_version = 6; // 6: a rounded model's coats of fur (Coat)
 
 // How a write read its matrix: as stored (correct), or a plain matrix read as a paired one (p) or the reverse (q).
 enum class Layout : uint8_t { correct, p, q };
@@ -259,6 +259,15 @@ bool make_ginja_meshes(sl_ninja_model& model);
 
 } // namespace sonar::ninja
 
+namespace sonar::ninja {
+// A coat of fur (smooth.cpp): the model's last sections are its coats', in order, each drawn as section of is, with
+// no strip of its own.
+struct Coat {
+    uint32_t of = 0;
+    float tile = 1.0f;
+};
+} // namespace sonar::ninja
+
 struct sl_ninja_model {
     uint32_t flags = 0;
     uint64_t key = 0;
@@ -281,6 +290,7 @@ struct sl_ninja_model {
     // morph moves it.
     sonar::Vector<uint32_t> share_starts;
     sonar::Vector<sonar::ninja::Share> shares;
+    sonar::Vector<sonar::ninja::Coat> coats; // a rounded model's alone
     sonar::ninja::Strip end; // the state the lists leave: its blend, material, texture and wraps, and their set bits
     sl_mesh meshes[2] = {};  // the rigid sections' mesh, then the terms', or either alone
     uint32_t mesh_count = 0;

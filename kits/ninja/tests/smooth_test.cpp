@@ -619,6 +619,119 @@ TEST_CASE("kit ninja smooth: a lining is the surface again, further in and facin
     CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), t.root, 0, &o, &none_made), SL_ERROR_INVALID_ARGUMENT);
 }
 
+// A textured square on one node, corners 0 to 3.
+uint32_t textured_square(Image& im) {
+    const uint32_t m = model(im), v = im.at();
+    vertices_29(im, 0, {{0, 0, 0}, {4, 0, 0}, {0, 4, 0}, {4, 4, 0}}, {0, 0, 1});
+    vertices_end(im);
+    const uint32_t p = im.at();
+    strips(im, 0x41, 0, {{0, 0, 0, 1, 256, 0, 2, 0, 256, 3, 256, 256}}, 3);
+    polygons_end(im);
+    set_lists(im, m, v, p);
+    return m;
+}
+
+TEST_CASE(
+    "kit ninja smooth: fur is the textured surface again in layers, as long as its corners say, and bends with it") {
+    Built b;
+    const uint32_t m = textured_square(b.image); // corner 0 bare
+    sl_ninja_smooth o = options(2, 0);
+    const Model plain(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    const sl_ninja_smooth_hair hairs[3] = {{1, 1.0f}, {2, 1.0f}, {3, 0.5f}};
+    sl_ninja_smooth_fur fur{0.5f, 4, 2.0f, {}, hairs, 3};
+    o.fur = &fur;
+    const Model furred(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(furred.m->key != plain.m->key);
+    REQUIRE_EQ(plain.m->sections.size(), size_t{1});
+    REQUIRE_EQ(furred.m->sections.size(), size_t{2});
+    CHECK_EQ(furred.m->counts.sections, 2u);
+    // Every triangle here reaches a furred corner's share, so each layer is the whole surface.
+    CHECK_EQ(furred.triangles(), 5 * plain.triangles());
+    const auto rest = posed(furred.m);
+    const Section& coat = furred.m->sections[1];
+    float top = 0.0f;
+    for (uint32_t i = 0; i < coat.vertex_count; ++i) {
+        const Vertex& c = furred.m->vertices[coat.first_vertex + i];
+        const P& q = rest[coat.first_vertex + i];
+        CHECK(q.z >= -1e-5f);
+        top = std::fmax(top, q.z);
+        CHECK_EQ(c.colour[0], 255);
+    }
+    CHECK(top > 0.3f);
+    CHECK(top < 0.5f + 1e-4f);
+    // Fur at one corner alone: the bare part takes no layers, and where it ends no hair reaches one.
+    fur.hairs = hairs + 2;
+    fur.hair_count = 1;
+    o.steps = 3;
+    const Model patch(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(patch.triangles() > 4 * plain.triangles());
+    CHECK(patch.triangles() < 4 * furred.triangles());
+    o.steps = 2;
+    const auto flat = posed(patch.m);
+    const Section& part = patch.m->sections[1];
+    uint32_t bare = 0;
+    for (uint32_t i = 0; i < part.vertex_count; ++i)
+        bare += flat[part.first_vertex + i].z < 0.01f && patch.m->vertices[part.first_vertex + i].colour[3] == 255;
+    CHECK(bare != 0u);
+    fur.hairs = hairs;
+    fur.hair_count = 3;
+    // Leaning, its tips move along the surface and no further out.
+    fur.lay[0] = 3.0f;
+    const Model leaning(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    const auto leant = posed(leaning.m);
+    REQUIRE_EQ(leant.size(), rest.size());
+    float most = 0.0f;
+    for (size_t i = 0; i < rest.size(); ++i) {
+        CHECK(std::fabs(leant[i].z - rest[i].z) < 1e-5f);
+        most = std::fmax(most, leant[i].x - rest[i].x);
+    }
+    CHECK(most > 0.2f);
+    CHECK(leaning.m->key != furred.m->key);
+
+    sl_ninja_model* none_made = nullptr;
+    const sl_ninja_smooth_hair wrong[4][2] = {
+        {{9, 1.0f}, {1, 1.0f}}, {{1, 1.0f}, {1, 1.0f}}, {{1, 1.5f}, {2, 1.0f}}, {{1, NAN}, {2, 1.0f}}};
+    for (const auto& w : wrong) {
+        const sl_ninja_smooth_fur bad{0.5f, 4, 2.0f, {}, w, 2};
+        o.fur = &bad;
+        CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &none_made),
+                 SL_ERROR_INVALID_ARGUMENT);
+    }
+    const sl_ninja_smooth_fur bad[5] = {{0.0f, 4, 2.0f, {}, hairs, 3},
+                                        {0.5f, 0, 2.0f, {}, hairs, 3},
+                                        {0.5f, 33, 2.0f, {}, hairs, 3},
+                                        {0.5f, 4, 0.0f, {}, hairs, 3},
+                                        {0.5f, 4, 2.0f, {0, NAN, 0}, hairs, 3}};
+    for (const sl_ninja_smooth_fur& f : bad) {
+        o.fur = &f;
+        CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &none_made),
+                 SL_ERROR_INVALID_ARGUMENT);
+    }
+}
+
+TEST_CASE("kit ninja smooth: fur is kept by the store") {
+    Built b;
+    const uint32_t root = textured_square(b.image);
+    sl_ninja_smooth o = options(1, 0);
+    const sl_ninja_smooth_hair hairs[1] = {{0, 1.0f}};
+    const sl_ninja_smooth_fur fur{0.5f, 3, 2.0f, {}, hairs, 1};
+    o.fur = &fur;
+    const Model made(b, root, SL_NINJA_COMPILE_MODEL, &o);
+    REQUIRE_EQ(made.m->coats.size(), size_t{1});
+    std::vector<uint8_t> bytes(sl_ninja_model_write(made.m, nullptr, 0));
+    REQUIRE_EQ(sl_ninja_model_write(made.m, bytes.data(), bytes.size()), bytes.size());
+    sl_ninja_model* read = nullptr;
+    REQUIRE_EQ(sl_ninja_model_read(bytes.data(), bytes.size(), &read), SL_OK);
+    REQUIRE_EQ(read->coats.size(), size_t{1});
+    CHECK_EQ(read->coats[0].of, 0u);
+    CHECK_EQ(read->coats[0].tile, 2.0f);
+    std::vector<uint8_t> again(sl_ninja_model_write(read, nullptr, 0));
+    REQUIRE_EQ(again.size(), bytes.size());
+    sl_ninja_model_write(read, again.data(), again.size());
+    CHECK(again == bytes);
+    sl_ninja_model_release(read);
+}
+
 TEST_CASE("kit ninja smooth: rounded texture coordinates keep their seams and stay in the picture") {
     Built b;
     Image& im = b.image;

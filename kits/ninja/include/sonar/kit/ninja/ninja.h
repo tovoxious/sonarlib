@@ -485,6 +485,25 @@ typedef struct sl_ninja_smooth_lining {
                           reaches; 0s: each point faces in */
 } sl_ninja_smooth_lining;
 
+/** How long the fur is at a corner, as a share of sl_ninja_smooth_fur.length, 0 to 1. */
+typedef struct sl_ninja_smooth_hair {
+    uint32_t corner;
+    float share;
+} sl_ninja_smooth_hair;
+
+/** Fur on a rounded surface: its textured sections again in layers, each further out, of which a draw keeps what the
+    hairs of a small picture of its own reach up to, in the surface's own colours. Its length runs between the corners
+    as the surface does. A lining and a piece that is not rounded off grow none. A draw whose material is not opaque,
+    and a shadow's, leaves it out. */
+typedef struct sl_ninja_smooth_fur {
+    float length;    /**< in the rest pose, more than 0 */
+    uint32_t layers; /**< 1 to 32: as many times the surface's triangles */
+    float tile;      /**< how often the hairs' picture, 64 hairs across, repeats over a texture, more than 0 */
+    float lay[3];    /**< the way the hairs lean in the rest pose, along the surface; 0s: straight out */
+    const sl_ninja_smooth_hair* hairs; /**< the corners that have fur, each once; the others have none */
+    uint32_t hair_count;               /**< 1 or more */
+} sl_ninja_smooth_fur;
+
 /** How sl_ninja_compile_chunk_smooth rounds a model off. */
 typedef struct sl_ninja_smooth {
     uint32_t struct_size; /**< sizeof(sl_ninja_smooth) */
@@ -510,6 +529,7 @@ typedef struct sl_ninja_smooth {
     uint32_t move_count;
     const sl_ninja_smooth_lining* linings; /**< one a surface at most */
     uint32_t lining_count;
+    const sl_ninja_smooth_fur* fur; /**< NULL: none */
 } sl_ninja_smooth;
 
 /** sl_ninja_compile_chunk of a tree whose surface is then rounded off by Loop subdivision, its corners welded across
@@ -523,7 +543,7 @@ typedef struct sl_ninja_smooth {
     moves each new vertex as it is a sum of the original corners'; its normals turn by the same sum, and so does a
     shape (sl_ninja_shape_create). SL_ERROR_INVALID_ARGUMENT for a piece or an edge of a corner the model does not have,
    two pieces of one surface, a surface that cannot take the piece's place, or a moved corner that is moved twice, of
-   such a piece or of a surface in one plane. */
+   such a piece or of a surface in one plane, or fur on a corner given twice. */
 SL_API sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t address, uint32_t flags,
                                                const sl_ninja_smooth* smooth, sl_ninja_model** out);
 

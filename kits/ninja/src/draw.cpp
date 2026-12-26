@@ -6,6 +6,7 @@
 // alpha test, through one material per distinct state. Joints take the console's eye-space matrices to core's world.
 #include "draw.hpp"
 #include "morph.hpp"
+#include "coat.hpp"
 #include "smooth.hpp"
 
 #include <sonar/base/memory.hpp>
@@ -88,6 +89,7 @@ void apply_swap(const Swap& swap, sl_combiner_desc& c) {
     c.stages[0].tex_swap = 2;
 }
 
+constexpr uint8_t coat_reference = 8;      // a hair's edge, of its height above the layer times 4
 constexpr uint8_t cutout_reference = 0x9F; // past the middle, as the texels that are not there are black
 
 // The combiner and material a key draws with: GXInit's state where Ginja sets none.
@@ -135,10 +137,46 @@ void describe(const Key& k, sl_combiner_desc& c, sl_material_desc& m) {
             g.source = SL_TEXGEN_FROM_TEXCOORD0;
         }
     }
+    if (k.coat) {
+        // The skin's colour times the hair's own brightness, twice, darker towards the hair's foot: 1/2 and the layer.
+        // The alpha is what the hair stands above the layer, and nothing where the skin has a hole.
+        c.stage_count = 4;
+        for (int i = 1; i < 4; ++i) {
+            c.stages[i] = s;
+            c.stages[i].ras_swap = 0;
+            c.stages[i].tex_swap = 0;
+            c.stages[i].texture = SL_COMBINER_NO_TEXTURE;
+            c.stages[i].alpha = {SL_CA_ZERO, SL_CA_ZERO,    SL_CA_ZERO, SL_CA_APREV, SL_TEV_ADD,
+                                 SL_TB_ZERO, SL_CS_SCALE_1, 1,          SL_TEVPREV};
+        }
+        s.alpha = {SL_CA_ZERO, SL_CA_ZERO,    SL_CA_ZERO, SL_CA_TEXA, SL_TEV_ADD,
+                   SL_TB_ZERO, SL_CS_SCALE_1, 1,          SL_TEVREG0};
+        c.stages[2].alpha = {SL_CA_ZERO, SL_CA_APREV,   SL_CA_A0, SL_CA_ZERO, SL_TEV_ADD,
+                             SL_TB_ZERO, SL_CS_SCALE_1, 1,        SL_TEVPREV};
+        c.stages[1].texture = 1;
+        c.stages[1].texcoord = 1;
+        c.stages[1].color = {SL_CC_ZERO, SL_CC_CPREV,   SL_CC_TEXC, SL_CC_ZERO, SL_TEV_ADD,
+                             SL_TB_ZERO, SL_CS_SCALE_2, 1,          SL_TEVPREV};
+        c.stages[1].alpha = {SL_CA_RASA, SL_CA_ZERO,    SL_CA_ZERO, SL_CA_TEXA, SL_TEV_SUB,
+                             SL_TB_ZERO, SL_CS_SCALE_4, 1,          SL_TEVPREV};
+        c.stages[2].konst_color = SL_KCSEL_1_2;
+        c.stages[2].color = {SL_CC_ZERO, SL_CC_CPREV,   SL_CC_KONST, SL_CC_ZERO, SL_TEV_ADD,
+                             SL_TB_ZERO, SL_CS_SCALE_1, 1,           SL_TEVREG0};
+        c.stages[3].color = {SL_CC_ZERO, SL_CC_CPREV,   SL_CC_RASA, SL_CC_C0,  SL_TEV_ADD,
+                             SL_TB_ZERO, SL_CS_SCALE_1, 1,          SL_TEVPREV};
+        c.texgen_count = 2;
+        c.texgens[1].type = SL_TEXGEN_MATRIX;
+        c.texgens[1].source = SL_TEXGEN_FROM_TEXCOORD0;
+    }
     c.channel_count = 1;
     const uint8_t source = k.material_vtx ? SL_CHANNEL_FROM_VERTEX : SL_CHANNEL_FROM_REGISTER;
     c.lighting[0] = {k.lit, source, SL_CHANNEL_FROM_REGISTER, k.lights, SL_DIFFUSE_CLAMP, SL_ATTENUATION_NONE};
-    c.lighting[2] = {0, source, SL_CHANNEL_FROM_REGISTER, 0, SL_DIFFUSE_CLAMP, SL_ATTENUATION_NONE};
+    c.lighting[2] = {0,
+                     k.coat ? uint8_t{SL_CHANNEL_FROM_VERTEX} : source,
+                     SL_CHANNEL_FROM_REGISTER,
+                     0,
+                     SL_DIFFUSE_CLAMP,
+                     SL_ATTENUATION_NONE};
     m = sl_material_desc{};
     m.struct_size = sizeof m;
     m.cull = static_cast<sl_cull>(k.cull);
@@ -505,6 +543,23 @@ void simulate(const sl_ninja_model& m, const sl_ninja_chunk_desc& d, const uint3
         }
     }
 
+    // The coats of fur, as the skins they grow on, but cut out and never see-through.
+    const size_t first_coat = m.sections.size() - m.coats.size();
+    for (size_t i = 0; i < m.coats.size(); ++i) {
+        State& st = states[first_coat + i];
+        st = states[m.coats[i].of];
+        st.changed = false;
+        if (st.skip || shadow || !st.key.textured || st.key.env || st.material[3] != 255) {
+            st.skip = st.bare = true;
+            continue;
+        }
+        st.key.coat = 1;
+        st.key.blend = st.key.src = st.key.dst = 0;
+        st.key.early = 0;
+        st.key.write = 1;
+        st.key.reference = coat_reference;
+    }
+
     // What the lists leave, and end_chunk_draw's reference.
     const Strip& e = m.end;
     const Held eh = held(lists, e);
@@ -526,6 +581,23 @@ void simulate(const sl_ninja_model& m, const sl_ninja_chunk_desc& d, const uint3
     }
 }
 
+// The hairs' picture, made once.
+bool make_hairs(sl_ninja_draw& draw) {
+    if (draw.hairs.id != 0)
+        return true;
+    sonar::Vector<uint8_t> texels;
+    sl_texture_desc t{};
+    t.struct_size = sizeof t;
+    if (!sonar::ninja::hair_picture(texels, t.mip_count))
+        return false;
+    t.width = t.height = sonar::ninja::hair_picture_size;
+    t.format = SL_TEXTURE_RGBA8;
+    t.data = texels.data();
+    t.debug_name = "ninja hairs";
+    draw.hairs = sl_texture_create(&t);
+    return draw.hairs.id != 0;
+}
+
 } // namespace
 
 sl_ninja_draw* sl_ninja_draw_create(void) {
@@ -537,12 +609,16 @@ sl_ninja_draw* sl_ninja_draw_create(void) {
         sonar::mem_delete(draw);
         return nullptr;
     }
+    if (sl_render_is_initialized())
+        (void)make_hairs(*draw); // now, not as the first furred creature walks in; a coat's draw tries again
     return draw;
 }
 
 void sl_ninja_draw_destroy(sl_ninja_draw* draw) {
-    if (draw)
-        sonar::mem_delete(draw);
+    if (!draw)
+        return;
+    sl_texture_release(draw->hairs);
+    sonar::mem_delete(draw);
 }
 
 void sl_ninja_draw_advance(sl_ninja_draw* draw) {
@@ -627,6 +703,7 @@ sl_result sl_ninja_draw_chunk(sl_ninja_draw* draw, sl_frame* frame, sl_view view
     // Each section's material, and what leaves it undrawn.
     if (!draw->materials.resize(section_count) || !draw->sections.resize(section_count) ||
         !draw->params.resize(section_count) || !draw->bindings.resize(section_count) ||
+        !draw->coat_bindings.resize(2 * model->coats.size()) || !draw->coat_xforms.resize(2 * model->coats.size()) ||
         (d.uv_offset_count != 0 && !draw->uv_xforms.resize(section_count)))
         return SL_ERROR_OUT_OF_MEMORY;
     bool env_gpu = false, env_cpu = false;
@@ -636,7 +713,8 @@ sl_result sl_ninja_draw_chunk(sl_ninja_draw* draw, sl_frame* frame, sl_view view
         draw->materials[i] = sl_material{};
         out.path_changes += st.changed ? 1u : 0u;
         if (st.skip) {
-            ++(st.hidden ? out.hidden_sections : out.passed_over);
+            if (!st.bare)
+                ++(st.hidden ? out.hidden_sections : out.passed_over);
             continue;
         }
         const bool cpu = (section.bits & strip_cpu) != 0;
@@ -647,13 +725,17 @@ sl_result sl_ninja_draw_chunk(sl_ninja_draw* draw, sl_frame* frame, sl_view view
         if (st.key.textured) {
             if (st.texture < 0 || static_cast<uint32_t>(st.texture) >= d.texture_count ||
                 d.textures[st.texture].texture.id == 0) {
-                ++out.missing_textures;
-                st.skip = true;
+                out.missing_textures += st.key.coat ? 0u : 1u;
+                st.skip = st.bare = true;
                 continue;
             }
             if (d.flags & SL_NINJA_DRAW_EXTRA_STAGES)
                 ++out.extra_stages;
         }
+        if (st.key.coat && !make_hairs(*draw)) // no memory for the picture: no fur
+            st.skip = st.bare = true;
+        if (st.skip)
+            continue;
         draw->materials[i] = draw->material(st.key);
         if (draw->materials[i].id == 0)
             return sl_render_is_initialized() ? SL_ERROR_OUT_OF_MEMORY : SL_ERROR_NOT_INITIALIZED;
@@ -762,6 +844,25 @@ sl_result sl_ninja_draw_chunk(sl_ninja_draw* draw, sl_frame* frame, sl_view view
             }
             is.texture_xforms = &x;
             is.texture_xform_count = 1;
+        }
+        if (st.key.coat) {
+            const size_t coat = i - (section_count - model->coats.size());
+            sl_texture_binding* b = &draw->coat_bindings[2 * coat];
+            b[0] = draw->bindings[i];
+            b[1] = sl_texture_binding{};
+            b[1].texture = draw->hairs;
+            is.textures = b;
+            is.texture_count = 2;
+            sl_xform* x = &draw->coat_xforms[2 * coat];
+            x[0] = is.texture_xform_count != 0 ? is.texture_xforms[0] : sl_xform{};
+            sl_mat34 size = identity;
+            size.m[0][0] = size.m[1][1] = model->coats[coat].tile;
+            x[1] = sl_xform_set(frame, make_id(d.id, model->joint_count + textured_frame_xforms + section_count + i),
+                                &size, SL_XFORM_LERP);
+            if (x[1].id == 0)
+                return SL_ERROR_BUSY;
+            is.texture_xforms = x;
+            is.texture_xform_count = 2;
         }
         if (st.key.lit) {
             is.lights = d.lights;

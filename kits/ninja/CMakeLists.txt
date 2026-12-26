@@ -3,7 +3,7 @@
 # chunk and Ginja models compiled into core models, and the screen's 2D draws, read from the console's bytes, for any
 # port whose game carries Ninja or Ginja. Depends on core and formats/gc/gx.
 sonar_add_kit(ninja
-    SOURCES src/bindings.cpp src/check.cpp src/compile.cpp src/draw.cpp src/ginja.cpp src/ginja_draw.cpp src/host.cpp
+    SOURCES src/bindings.cpp src/check.cpp src/coat.cpp src/compile.cpp src/draw.cpp src/ginja.cpp src/ginja_draw.cpp src/host.cpp
             src/import.cpp src/morph.cpp src/pixel.cpp src/pose.cpp src/screen.cpp src/screen_backdrop.cpp
             src/shape.cpp src/smooth.cpp src/source.cpp src/store.cpp src/texture.cpp
     LINKS sonar::fmt_gx

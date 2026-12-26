@@ -363,6 +363,60 @@ TEST_CASE("kit ninja: a rounded model's CMPR edge is cut, not blended, unless th
     sl_ninja_model_release(rounded);
 }
 
+TEST_CASE("kit ninja: a rounded model's fur draws after its skin with the hairs' picture, and not see-through") {
+    Library lib;
+    Draw draw;
+    Built b;
+    const uint32_t root = textured_model(b.image, 0x01);
+    sl_ninja_smooth o{};
+    o.struct_size = sizeof o;
+    o.steps = 1;
+    o.max_joints = 12;
+    const sl_ninja_smooth_hair hairs[1] = {{0, 1.0f}};
+    const sl_ninja_smooth_fur fur{0.5f, 3, 2.5f, {}, hairs, 1};
+    o.fur = &fur;
+    sl_ninja_model* furred = nullptr;
+    REQUIRE_EQ(sl_ninja_compile_chunk_smooth(b.src(), root, SL_NINJA_COMPILE_MODEL, &o, &furred), SL_OK);
+    Texture rgba;
+    const sl_mat34 matrices[1] = {identity};
+    sl_ninja_chunk_desc d = chunk_desc(furred, matrices, &rgba.entry, 1);
+    {
+        Frame f(draw.get(), furred, d);
+        REQUIRE_EQ(f.result, SL_OK);
+        REQUIRE_EQ(f.draws(), 2u);
+        const sl_capture_draw& skin = f.draw(0);
+        const sl_capture_draw& coat = f.draw(1);
+        CHECK_EQ(skin.texture_count, 1u);
+        REQUIRE_EQ(coat.texture_count, 2u);
+        CHECK_EQ(coat.material.blend, SL_BLEND_OPAQUE);
+        CHECK_EQ(coat.material.flags & SL_MATERIAL_NO_DEPTH_WRITE, 0u);
+        CHECK_EQ(coat.combiner.early_depth, 0);
+        CHECK_EQ(coat.combiner.alpha_test, 1);
+        // The hairs' height less the layer's, the vertex's alpha: what is left is kept.
+        CHECK_EQ(coat.combiner.stages[1].texture, 1);
+        CHECK_EQ(coat.combiner.stages[1].alpha.op, SL_TEV_SUB);
+        CHECK_EQ(coat.combiner.fog, skin.combiner.fog);
+        const auto t = f.triangles(1);
+        REQUIRE(!t.empty());
+        const Section& s = furred->sections[1];
+        for (uint32_t k = 0; k < 3; ++k) {
+            const Vertex& v = furred->vertices[s.first_vertex + furred->indices[s.first_index + k]];
+            CHECK_EQ(t[0]->v[k].color[0][3], v.colour[3]);
+            CHECK_EQ(t[0]->v[k].texcoord[0][0], v.uv[0]);
+            CHECK_EQ(t[0]->v[k].texcoord[1][0], 2.5f * v.uv[0]);
+            CHECK_EQ(t[0]->v[k].texcoord[1][1], 2.5f * v.uv[1]);
+        }
+    }
+    d.start.material[3] = 128;
+    {
+        Frame f(draw.get(), furred, d);
+        REQUIRE_EQ(f.result, SL_OK);
+        CHECK_EQ(f.draws(), 1u);
+        CHECK_EQ(f.out.hidden_sections, 0u);
+    }
+    sl_ninja_model_release(furred);
+}
+
 TEST_CASE("kit ninja: a pass leaves out the textured strips of the other pass, never a 0x40 strip") {
     Library lib;
     Draw draw;

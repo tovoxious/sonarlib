@@ -51,10 +51,11 @@ struct Key {
     uint8_t cull = 0;         // sl_cull
     uint8_t fog = 0;          // sl_fog
     uint8_t fog_range = 0;
-    Swap swap; // stage 0's
+    uint8_t coat = 0; // a coat of fur: texture 1 is the hairs' picture, the vertex's alpha its layer
+    Swap swap;        // stage 0's
     bool operator==(const Key&) const = default;
 };
-static_assert(sizeof(Key) == 23);
+static_assert(sizeof(Key) == 24);
 
 // What a Ginja record draws with: the material's key, its combiner and material as fields, each 0 where unused.
 struct GinjaKey {
@@ -113,6 +114,7 @@ struct State {
     uint8_t wrap_s = 1, wrap_t = 1;
     bool skip = false;          // the pass leaves it out
     bool changed = false;       // the masks give its strips another path or lighting than the compile's
+    bool bare = false;          // a coat of fur left out, which counts as nothing
     bool hidden = false;        // the desc's drawn_nodes leaves its node out
     bool moved = false;         // the desc's uv offsets move its texture coordinates
     bool snap = false;          // unblended (SL_NINJA_UV_SNAP)
@@ -362,6 +364,9 @@ struct sl_ninja_draw {
     sonar::Vector<sl_instance_section> sections;
     sonar::Vector<sl_combiner_params> params;
     sonar::Vector<sl_texture_binding> bindings;
+    sonar::Vector<sl_texture_binding> coat_bindings; // the chunk draw's, two per coat of fur: its skin and the hairs
+    sonar::Vector<sl_xform> coat_xforms;             // the same, two per coat: its skin's and the hairs' size
+    sl_texture hairs{};                              // hair_picture's, once a coat is drawn
     sonar::Vector<sonar::ninja::CpuVertex> vertices;
     sonar::Vector<uint16_t> narrow;
     sonar::Vector<uint32_t> wide;
