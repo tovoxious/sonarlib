@@ -154,6 +154,12 @@ struct Part {
     float normal[3] = {};
 };
 
+// A write's share of a part's move: the write's own move times the coefficient.
+struct Share {
+    uint32_t term = 0;
+    float coefficient = 0.0f;
+};
+
 struct Vertex {
     uint32_t value = 0;
     uint8_t colour[4] = {0xFF, 0xFF, 0xFF, 0xFF}; // RGBA
@@ -271,6 +277,10 @@ struct sl_ninja_model {
     sonar::Vector<sonar::ninja::Part> parts;
     sonar::Vector<uint32_t> indices;
     sonar::Vector<uint32_t> joint_maps;
+    // A rounded model's alone (smooth.cpp): part i's shares are shares[share_starts[i]] to those of i + 1, by which a
+    // morph moves it.
+    sonar::Vector<uint32_t> share_starts;
+    sonar::Vector<sonar::ninja::Share> shares;
     sonar::ninja::Strip end; // the state the lists leave: its blend, material, texture and wraps, and their set bits
     sl_mesh meshes[2] = {};  // the rigid sections' mesh, then the terms', or either alone
     uint32_t mesh_count = 0;

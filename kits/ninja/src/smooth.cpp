@@ -4,6 +4,7 @@
 // same sum of the corners' parts, which each joint then moves as it moves the corners: rounding and posing come to the
 // same in either order. The rest pose only says which corners meet, and what the normals are.
 #include "smooth.hpp"
+#include "morph.hpp"
 
 #include <sonar/base/hash.hpp>
 #include <sonar/base/hash_map.hpp>
@@ -86,6 +87,7 @@ bool multiply(const Matrix& a, uint32_t rows, const Matrix& b, uint32_t columns,
 
 struct Face {
     uint32_t points[3];
+    uint32_t normals[3] = {}; // once shaped: into the normals
     uint32_t section;
     float uv[3][2];
     float colour[3][4];
@@ -95,12 +97,13 @@ struct Edge {
     uint32_t a, b;
     uint32_t opposite[2];
     uint32_t faces = 0;
-    bool sharp = false;
+    uint8_t sharp = 0; // Sharp's
     bool border() const { return faces != 2; }
 };
 
 // What stays sharp: points that keep their place, those after the vector's end not among them, and edges, by
-// edge_key, that take a border's rule.
+// edge_key, that take a border's rule: sharp, or crisp, whose sides are shaded apart.
+constexpr uint8_t edge_sharp = 1, edge_crisp = 2;
 struct Sharp {
     Vector<uint8_t> points;
     HashMap<uint64_t, uint8_t> edges;
@@ -118,9 +121,10 @@ bool subdivide(const Vector<Face>& faces, uint32_t points, const Sharp& sharp, V
         for (int k = 0; k < 3; ++k) {
             const uint32_t a = f.points[k], b = f.points[(k + 1) % 3], c = f.points[(k + 2) % 3];
             const auto found = at.try_emplace(edge_key(a, b), static_cast<uint32_t>(edges.size()));
+            const uint8_t* held = found.inserted ? sharp.edges.find(edge_key(a, b)) : nullptr;
             if (!found.value ||
                 (found.inserted &&
-                 !edges.push_back(Edge{std::min(a, b), std::max(a, b), {}, 0, sharp.edges.contains(edge_key(a, b))})))
+                 !edges.push_back(Edge{std::min(a, b), std::max(a, b), {}, 0, held ? *held : uint8_t{0}})))
                 return false;
             Edge& e = edges[*found.value];
             if (e.faces < 2)
@@ -190,7 +194,7 @@ bool subdivide(const Vector<Face>& faces, uint32_t points, const Sharp& sharp, V
         return false;
     for (uint32_t i = 0; i < edges.size(); ++i)
         for (uint32_t end : {edges[i].a, edges[i].b})
-            if (edges[i].sharp && !still.edges.insert(edge_key(end, points + i), uint8_t{1}).value)
+            if (edges[i].sharp && !still.edges.insert(edge_key(end, points + i), edges[i].sharp).value)
                 return false;
 
     if (!out.reserve(faces.size() * 4))
@@ -228,9 +232,9 @@ bool subdivide(const Vector<Face>& faces, uint32_t points, const Sharp& sharp, V
     return true;
 }
 
-// steps steps of faces: the last faces, and every point's weights of the first points.
+// steps steps of faces: the last faces, every point's weights of the first points, and what is sharp among the last.
 bool loop(const Vector<Face>& faces, uint32_t points, const Sharp& sharp, uint32_t steps, Vector<Face>& out,
-          Matrix& weights) {
+          Matrix& weights, Sharp* last = nullptr) {
     Vector<Face> now;
     Sharp held[2];
     if (!now.assign(faces.data(), faces.size()))
@@ -238,10 +242,10 @@ bool loop(const Vector<Face>& faces, uint32_t points, const Sharp& sharp, uint32
     for (uint32_t s = 0; s < steps; ++s) {
         Vector<Face> next;
         Matrix step;
-        held[(s + 1) % 2].points.clear();
-        held[(s + 1) % 2].edges.clear();
-        if (!subdivide(now, s == 0 ? points : weights.rows(), s == 0 ? sharp : held[s % 2], next, held[(s + 1) % 2],
-                       step))
+        Sharp& still = last && s + 1 == steps ? *last : held[(s + 1) % 2];
+        still.points.clear();
+        still.edges.clear();
+        if (!subdivide(now, s == 0 ? points : weights.rows(), s == 0 ? sharp : held[s % 2], next, still, step))
             return false;
         if (s == 0) {
             weights.starts.swap(step.starts);
@@ -345,7 +349,7 @@ struct Cell {
 };
 
 struct OutKey {
-    uint32_t point, colour, s, t;
+    uint32_t point, normal, colour, s, t;
     bool operator==(const OutKey&) const = default;
 };
 
@@ -371,9 +375,23 @@ class Rounder {
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
         if (failed_ || !weld() || !gather_faces())
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
-        if (!shape() || !write())
-            return Smoothed::out_of_memory;
+        if (!find_pieces() || !shape() || !add_pieces() || !write())
+            return invalid_ ? Smoothed::invalid : Smoothed::out_of_memory;
         return Smoothed::done;
+    }
+
+    bool corners(Vector<float>& points, Vector<uint32_t>& triangles) {
+        if (!takes_all() || failed_ || !weld() || !gather_faces())
+            return false;
+        for (const Point& p : corners_)
+            for (double c : p.at)
+                if (!points.push_back(static_cast<float>(c)))
+                    return false;
+        for (const Face& f : faces_)
+            for (uint32_t p : f.points)
+                if (!triangles.push_back(p))
+                    return false;
+        return true;
     }
 
   private:
@@ -513,6 +531,9 @@ class Rounder {
     // The corners with less surface around them than the sharp angle, but for those of an open edge, and
     // their faces.
     bool find_sharp() {
+        for (uint32_t i = 0; i < o_.crisp_edge_count; ++i)
+            if (!sharp_.edges.insert(edge_key(o_.crisp_edges[2 * i], o_.crisp_edges[2 * i + 1]), edge_crisp).value)
+                return false;
         if (o_.sharp_angle <= 0.0f)
             return true;
         const size_t corners = corners_.size();
@@ -552,42 +573,74 @@ class Rounder {
             if (tips[f.points[0]] || tips[f.points[1]] || tips[f.points[2]])
                 for (int k = 0; k < 3; ++k) {
                     sharp_.points[f.points[k]] = 1;
-                    if (!sharp_.edges.insert(edge_key(f.points[k], f.points[(k + 1) % 3]), uint8_t{1}).value)
+                    if (!sharp_.edges.try_emplace(edge_key(f.points[k], f.points[(k + 1) % 3]), edge_sharp).value)
                         return false;
                 }
         return true;
     }
 
-    // The new faces, each new point's weights of the corners, and its place and normal in the rest pose.
-    bool shape() {
+    // Each connected piece, its winding by the normals its corners had (a mirrored node's piece is wound the other
+    // way), and the faces of those the options keep or put another in place of taken out of faces_.
+    bool find_pieces() {
         const auto corners = static_cast<uint32_t>(corners_.size());
-        Matrix rounded, cage;
-        if (!find_sharp() || !push_out(faces_, corners, sharp_, o_.cage_passes, o_.cage_amount, cage) ||
-            !loop(faces_, corners, sharp_, o_.steps, out_faces_, rounded) ||
-            !multiply(rounded, rounded.rows(), cage, corners, weights_))
-            return false;
-
-        // Each connected piece's winding, by the normals its corners had: a mirrored node's piece is wound the other
-        // way.
-        Vector<uint32_t> up;
-        Vector<double> agree;
-        if (!up.resize(corners) || !agree.resize(corners, 0.0))
+        if (!up_.resize(corners) || !agree_.resize(corners, 0.0) || !piece_of_.resize(corners, none) ||
+            !piece_faces_.resize(o_.piece_count))
             return false;
         for (uint32_t i = 0; i < corners; ++i)
-            up[i] = i;
+            up_[i] = i;
         for (const Face& f : faces_)
             for (int k = 1; k < 3; ++k)
-                up[root_of(up, f.points[k])] = root_of(up, f.points[0]);
+                up_[root_of(up_, f.points[k])] = root_of(up_, f.points[0]);
         for (const Face& f : faces_) {
             double normal[3];
             cross_of(corners_[f.points[0]], corners_[f.points[1]], corners_[f.points[2]], normal);
             for (uint32_t p : f.points)
-                agree[root_of(up, f.points[0])] += dot(normal, facing_[p].at);
+                agree_[root_of(up_, f.points[0])] += dot(normal, facing_[p].at);
         }
+        for (uint32_t i = 0; i < 2 * o_.crisp_edge_count; ++i)
+            if (o_.crisp_edges[i] >= corners)
+                return refuse();
+        if (o_.piece_count == 0)
+            return true;
+        for (uint32_t i = 0; i < o_.piece_count; ++i) {
+            if (o_.pieces[i].corner >= corners)
+                return refuse();
+            uint32_t& piece = piece_of_[root_of(up_, o_.pieces[i].corner)];
+            if (piece != none)
+                return refuse();
+            piece = i;
+        }
+        Vector<Face> rounded;
+        for (const Face& f : faces_) {
+            const uint32_t piece = piece_of_[root_of(up_, f.points[0])];
+            if (!(piece == none ? rounded : piece_faces_[piece]).push_back(f))
+                return false;
+        }
+        faces_.swap(rounded);
+        for (const Vector<Face>& f : piece_faces_)
+            if (f.empty())
+                return refuse();
+        return true;
+    }
+    bool refuse() {
+        invalid_ = true;
+        return false;
+    }
+
+    // The new faces, each new point's weights of the corners, and its normals in the rest pose.
+    bool shape() {
+        const auto corners = static_cast<uint32_t>(corners_.size());
+        Matrix rounded, cage;
+        Sharp last;
+        if (!find_sharp() || !push_out(faces_, corners, sharp_, o_.cage_passes, o_.cage_amount, cage) ||
+            !loop(faces_, corners, sharp_, o_.steps, out_faces_, rounded, &last) ||
+            !multiply(rounded, rounded.rows(), cage, corners, weights_) || (o_.move_count != 0 && !move_corners()) ||
+            (o_.smooth_texcoords && !faces_.empty() && !shape_texcoords()) || !split_normals(last))
+            return false;
 
         const uint32_t points = weights_.rows();
         Vector<Point> place;
-        if (!place.resize(points) || !normals_.resize(points))
+        if (!place.resize(points))
             return false;
         for (uint32_t i = 0; i < points; ++i)
             for (uint32_t k = weights_.starts[i]; k < weights_.starts[i + 1]; ++k)
@@ -596,23 +649,395 @@ class Rounder {
         for (size_t i = 0; i < out_faces_.size(); ++i) {
             const Face& f = out_faces_[i];
             const Face& from = faces_[i >> (2 * o_.steps)]; // each face's new ones are together
-            const double turn = agree[root_of(up, from.points[0])] < 0.0 ? -1.0 : 1.0;
+            const double turn = turn_of(from);
             double normal[3];
             cross_of(place[f.points[0]], place[f.points[1]], place[f.points[2]], normal);
-            for (uint32_t p : f.points)
+            for (uint32_t p : f.normals)
                 for (int c = 0; c < 3; ++c)
                     normals_[p].at[c] += turn * normal[c];
         }
-        for (Point& n : normals_) {
-            const double length = std::sqrt(dot(n.at, n.at));
-            for (double& c : n.at)
-                c = length > 0.0 ? c / length : 0.0;
+        for (Point& n : normals_)
+            make_unit(n);
+        return true;
+    }
+    double turn_of(const Face& f) { return agree_[root_of(up_, f.points[0])] < 0.0 ? -1.0 : 1.0; }
+    static void make_unit(Point& n) {
+        const double length = std::sqrt(dot(n.at, n.at));
+        for (double& c : n.at)
+            c = length > 0.0 ? c / length : 0.0;
+    }
+
+    // The new faces' normals' places: one a point, but at a crisp edge one for each of the sides the crisp edges part
+    // the point's faces into.
+    bool split_normals(const Sharp& last) {
+        const uint32_t points = weights_.rows();
+        for (Face& f : out_faces_)
+            for (int k = 0; k < 3; ++k)
+                f.normals[k] = f.points[k];
+        if (!normals_.resize(points))
+            return false;
+        if (o_.crisp_edge_count == 0)
+            return true;
+        const auto is_crisp = [&](uint32_t a, uint32_t b) {
+            const uint8_t* e = last.edges.find(edge_key(a, b));
+            return e && *e == edge_crisp;
+        };
+        const auto faces = static_cast<uint32_t>(out_faces_.size());
+        Vector<uint8_t> touched;
+        Vector<uint32_t> side, normal; // per face corner: towards its side's root; per root: its normal
+        HashMap<uint64_t, uint32_t> first;
+        if (!touched.resize(points, uint8_t{0}) || !side.resize(size_t{faces} * 3) ||
+            !normal.resize(size_t{faces} * 3, none))
+            return false;
+        for (uint32_t i = 0; i < faces * 3; ++i)
+            side[i] = i;
+        for (const Face& f : out_faces_)
+            for (int k = 0; k < 3; ++k)
+                if (is_crisp(f.points[k], f.points[(k + 1) % 3]))
+                    touched[f.points[k]] = touched[f.points[(k + 1) % 3]] = 1;
+        for (uint32_t i = 0; i < faces; ++i)
+            for (uint32_t k = 0; k < 3; ++k) {
+                const uint32_t n = (k + 1) % 3, a = out_faces_[i].points[k], b = out_faces_[i].points[n];
+                if (!(touched[a] || touched[b]) || is_crisp(a, b))
+                    continue;
+                const auto found = first.try_emplace(edge_key(a, b), 3 * i + k);
+                if (!found.value)
+                    return false;
+                if (found.inserted)
+                    continue;
+                const uint32_t j = *found.value / 3, m = *found.value % 3;
+                const uint32_t ja = 3 * j + m, jb = 3 * j + (m + 1) % 3; // the other face's ends of the edge
+                const bool same = out_faces_[j].points[m] == a;
+                side[root_of(side, 3 * i + k)] = root_of(side, same ? ja : jb);
+                side[root_of(side, 3 * i + n)] = root_of(side, same ? jb : ja);
+            }
+        for (uint32_t i = 0; i < faces; ++i)
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (!touched[out_faces_[i].points[k]])
+                    continue;
+                uint32_t& at = normal[root_of(side, 3 * i + k)];
+                if (at == none) {
+                    at = static_cast<uint32_t>(normals_.size());
+                    if (!normals_.push_back(Point{}))
+                        return false;
+                }
+                out_faces_[i].normals[k] = at;
+            }
+        return true;
+    }
+
+    // The new faces' texture coordinates rounded off as the surface is. In the picture's plane, a corner is one for
+    // each texture and coordinates it has; an edge of one face there, or where the picture turns over, is a seam,
+    // which stays straight, and a sharp edge of the surface is one of the picture.
+    bool shape_texcoords() {
+        struct TexKey {
+            uint32_t corner, texture, s, t;
+            bool operator==(const TexKey&) const = default;
+        };
+        struct TexEdge {
+            uint32_t faces = 0;
+            int turn = 0;
+            bool seam = false;
+        };
+        HashMap<TexKey, uint32_t> at;
+        HashMap<uint64_t, TexEdge> edges;
+        Vector<Face> flat, out;
+        Vector<Point> coords;
+        Sharp sharp;
+        if (!flat.assign(faces_.data(), faces_.size()))
+            return false;
+        for (Face& f : flat) {
+            const auto texture = static_cast<uint32_t>(m_.sections[f.section].texture);
+            for (int k = 0; k < 3; ++k) {
+                const auto found = at.try_emplace(
+                    TexKey{f.points[k], texture, float_word(f.uv[k][0] + 0.0f), float_word(f.uv[k][1] + 0.0f)},
+                    static_cast<uint32_t>(coords.size()));
+                Point p;
+                p.at[0] = f.uv[k][0];
+                p.at[1] = f.uv[k][1];
+                if (!found.value || (found.inserted && !coords.push_back(p)))
+                    return false;
+                f.points[k] = *found.value;
+            }
+            const Point &a = coords[f.points[0]], &b = coords[f.points[1]], &c = coords[f.points[2]];
+            const double area = (b.at[0] - a.at[0]) * (c.at[1] - a.at[1]) - (b.at[1] - a.at[1]) * (c.at[0] - a.at[0]);
+            const int turn = area > 0.0 ? 1 : area < 0.0 ? -1 : 0;
+            for (int k = 0; k < 3; ++k) {
+                const auto found = edges.try_emplace(edge_key(f.points[k], f.points[(k + 1) % 3]), TexEdge{});
+                if (!found.value)
+                    return false;
+                TexEdge& e = *found.value;
+                e.seam = e.seam || (e.faces != 0 && e.turn != turn);
+                e.turn = turn;
+                ++e.faces;
+            }
+        }
+        const auto count = static_cast<uint32_t>(coords.size());
+        if (!sharp.points.resize(count, uint8_t{0}))
+            return false;
+        for (size_t i = 0; i < flat.size(); ++i)
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t a = flat[i].points[k], b = flat[i].points[(k + 1) % 3];
+                const TexEdge& e = *edges.find(edge_key(a, b));
+                const bool seam = e.seam || e.faces != 2;
+                if (seam)
+                    sharp.points[a] = sharp.points[b] = 1;
+                if ((seam || sharp_.edges.contains(edge_key(faces_[i].points[k], faces_[i].points[(k + 1) % 3]))) &&
+                    !sharp.edges.try_emplace(edge_key(a, b), edge_sharp).value)
+                    return false;
+            }
+        Matrix cage, rounded, weights;
+        if (!push_out(flat, count, sharp, o_.cage_passes, o_.cage_amount, cage) ||
+            !loop(flat, count, sharp, o_.steps, out, rounded) ||
+            !multiply(rounded, rounded.rows(), cage, count, weights))
+            return false;
+        for (size_t i = 0; i < out.size(); ++i)
+            for (int k = 0; k < 3; ++k) {
+                double uv[2] = {};
+                const uint32_t p = out[i].points[k];
+                for (uint32_t x = weights.starts[p]; x < weights.starts[p + 1]; ++x)
+                    for (int c = 0; c < 2; ++c)
+                        uv[c] += weights.entries[x].weight * coords[weights.entries[x].column].at[c];
+                for (int c = 0; c < 2; ++c)
+                    out_faces_[i].uv[k][c] = static_cast<float>(uv[c]);
+            }
+        return true;
+    }
+
+    // The inverse of how a piece's corners spread about their middle; false where they are in one plane.
+    bool spread_of(const Vector<uint32_t>& own, const Point& middle, double (&inverse)[3][3]) const {
+        double spread[3][3] = {};
+        for (uint32_t p : own)
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    spread[r][c] += (corners_[p].at[r] - middle.at[r]) * (corners_[p].at[c] - middle.at[c]);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) {
+                const int r1 = (c + 1) % 3, r2 = (c + 2) % 3, c1 = (r + 1) % 3, c2 = (r + 2) % 3;
+                inverse[r][c] = spread[r1][c1] * spread[r2][c2] - spread[r1][c2] * spread[r2][c1];
+            }
+        const double volume =
+            spread[0][0] * inverse[0][0] + spread[0][1] * inverse[1][0] + spread[0][2] * inverse[2][0];
+        const double size = spread[0][0] + spread[1][1] + spread[2][2];
+        for (auto& row : inverse)
+            for (double& c : row)
+                c /= volume;
+        return volume > 1e-7 * size * size * size; // not in one plane, or nearly
+    }
+
+    // The options' moves, into weights_: a moved corner is itself and the sum of its piece's corners whose weights are
+    // the least, sum to 0 and give the way it goes, so that it follows their nodes as add_other's vertices do.
+    bool move_corners() {
+        const auto corners = static_cast<uint32_t>(corners_.size());
+        Vector<uint32_t> move_of;
+        if (!move_of.resize(corners, none))
+            return false;
+        for (uint32_t i = 0; i < o_.move_count; ++i) {
+            const uint32_t corner = o_.moves[i].corner;
+            if (corner >= corners || move_of[corner] != none || piece_of_[root_of(up_, corner)] != none)
+                return refuse();
+            move_of[corner] = i;
+        }
+        Matrix moved, product;
+        if (!moved.begin())
+            return false;
+        for (uint32_t i = 0; i < corners; ++i) {
+            if (move_of[i] == none) {
+                if (!moved.entries.push_back(Entry{i, 1.0}) || !moved.end_row())
+                    return false;
+                continue;
+            }
+            Vector<uint32_t> own;
+            Point middle;
+            for (uint32_t p = 0; p < corners; ++p) {
+                if (root_of(up_, p) != root_of(up_, i))
+                    continue;
+                if (!own.push_back(p))
+                    return false;
+                for (int c = 0; c < 3; ++c)
+                    middle.at[c] += corners_[p].at[c];
+            }
+            for (double& c : middle.at)
+                c /= static_cast<double>(own.size());
+            double inverse[3][3], by[3] = {};
+            if (!spread_of(own, middle, inverse))
+                return refuse();
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    by[r] += inverse[r][c] * o_.moves[move_of[i]].by[c];
+            for (uint32_t p : own) {
+                double w = p == i ? 1.0 : 0.0;
+                for (int c = 0; c < 3; ++c)
+                    w += by[c] * (corners_[p].at[c] - middle.at[c]);
+                if (!moved.entries.push_back(Entry{p, w}))
+                    return false;
+            }
+            if (!moved.end_row())
+                return false;
+        }
+        if (!multiply(weights_, weights_.rows(), moved, corners, product))
+            return false;
+        weights_ = std::move(product);
+        return true;
+    }
+
+    // The pieces that are not rounded off, after the others' new faces.
+    bool add_pieces() {
+        for (uint32_t i = 0; i < o_.piece_count; ++i) {
+            // Its corners, each once, and their middle.
+            Vector<uint32_t> own, made; // per corner: its new point
+            if (!made.resize(corners_.size(), none))
+                return false;
+            Point middle;
+            for (const Face& f : piece_faces_[i])
+                for (uint32_t p : f.points)
+                    if (made[p] == none) {
+                        made[p] = 0;
+                        if (!own.push_back(p))
+                            return false;
+                        for (int c = 0; c < 3; ++c)
+                            middle.at[c] += corners_[p].at[c];
+                    }
+            for (double& c : middle.at)
+                c /= static_cast<double>(own.size());
+            if (!(o_.pieces[i].positions ? add_other(o_.pieces[i], piece_faces_[i], own, middle)
+                                         : add_flat(o_.pieces[i], piece_faces_[i], own, made)))
+                return false;
         }
         return true;
     }
 
-    // Point's parts, its strongest joints' alone, into parts; its normal in each joint's space where normal is set.
-    bool point_parts(uint32_t point, bool normal, Vector<Part>& parts) {
+    bool add_flat(const sl_ninja_smooth_piece& piece, const Vector<Face>& faces, const Vector<uint32_t>& own,
+                  Vector<uint32_t>& made) {
+        const double scale = piece.scale, share = (1.0 - scale) / static_cast<double>(own.size());
+        for (uint32_t p : own) {
+            made[p] = weights_.rows();
+            for (uint32_t q : own) {
+                const double w = share + (p == q ? scale : 0.0);
+                if (w != 0.0 && !weights_.entries.push_back(Entry{q, w}))
+                    return false;
+            }
+            if (!weights_.end_row())
+                return false;
+        }
+        for (Face f : faces) {
+            Point normal;
+            cross_of(corners_[f.points[0]], corners_[f.points[1]], corners_[f.points[2]], normal.at);
+            for (double& c : normal.at)
+                c *= turn_of(f);
+            make_unit(normal);
+            for (int k = 0; k < 3; ++k) {
+                f.points[k] = made[f.points[k]];
+                f.normals[k] = static_cast<uint32_t>(normals_.size());
+            }
+            if (!normals_.push_back(normal) || !out_faces_.push_back(f))
+                return false;
+        }
+        return true;
+    }
+
+    // Each vertex as the sum of the piece's corners whose weights are the least, sum to 1 and give its place: an even
+    // share each, and what the corners' spread about their middle makes of the vertex's way from it.
+    bool add_other(const sl_ninja_smooth_piece& piece, const Vector<Face>& faces, const Vector<uint32_t>& own,
+                   const Point& middle) {
+        double inverse[3][3];
+        if (!spread_of(own, middle, inverse))
+            return refuse();
+        const auto first = weights_.rows(), first_normal = static_cast<uint32_t>(normals_.size());
+        for (uint32_t i = 0; i < piece.vertex_count; ++i) {
+            double way[3] = {}, by[3] = {};
+            Point normal;
+            for (int c = 0; c < 3; ++c) {
+                way[c] = piece.positions[3 * i + static_cast<uint32_t>(c)] - middle.at[c];
+                normal.at[c] = piece.normals[3 * i + static_cast<uint32_t>(c)];
+            }
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    by[r] += inverse[r][c] * way[c];
+            for (uint32_t p : own) {
+                double w = 1.0 / static_cast<double>(own.size());
+                for (int c = 0; c < 3; ++c)
+                    w += by[c] * (corners_[p].at[c] - middle.at[c]);
+                if (!weights_.entries.push_back(Entry{p, w}))
+                    return false;
+            }
+            make_unit(normal);
+            if (!weights_.end_row() || !normals_.push_back(normal))
+                return false;
+        }
+        const bool turned = turn_of(faces[0]) < 0.0;
+        for (uint32_t i = 0; i < piece.index_count; i += 3) {
+            Face f = faces[0];
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t v = piece.indices[i + static_cast<uint32_t>(turned ? 2 - k : k)];
+                f.points[k] = first + v;
+                f.normals[k] = first_normal + v;
+                f.uv[k][0] = piece.texcoords[2 * v];
+                f.uv[k][1] = piece.texcoords[2 * v + 1];
+                std::memcpy(f.colour[k], faces[0].colour[0], sizeof f.colour[k]);
+            }
+            if (!out_faces_.push_back(f))
+                return false;
+        }
+        return true;
+    }
+
+    // The original vertex's parts as sums of its writes (vertex_parts), into recipes_ and recipe_shares_; none where
+    // they are not its parts, which then do not move.
+    bool recipes_of(uint32_t vertex) {
+        if (still_.empty() && !still_.resize(m_.terms.size() + 1, uint8_t{0}))
+            return false;
+        const Vertex& v = m_.vertices[vertex];
+        for (const bool normal : {true, false}) {
+            bool inexact = false;
+            if (!vertex_parts(m_, v, normal, false, still_.data(), still_.data(), chain_, recipes_, recipe_shares_,
+                              inexact))
+                return false;
+            bool paired = recipes_.size() == v.part_count;
+            for (uint32_t k = 0; paired && k < v.part_count; ++k)
+                paired = recipes_[k].joint == m_.parts[v.first_part + k].joint;
+            if (paired)
+                return true;
+        }
+        recipes_.clear();
+        return true;
+    }
+
+    // The writes' shares of the part of point on joint, each corner's scaled by scale; the part's end.
+    bool add_shares(uint32_t point, uint32_t joint, double by) {
+        const auto start = static_cast<uint32_t>(shares_.size());
+        for (uint32_t i = weights_.starts[point]; i < weights_.starts[point + 1]; ++i) {
+            const Entry& e = weights_.entries[i];
+            const uint32_t vertex = source_[e.column];
+            const Vertex& v = m_.vertices[vertex];
+            if (!recipes_of(vertex))
+                return false;
+            const double scale = scale_of(v);
+            for (uint32_t k = 0; k < recipes_.size(); ++k) {
+                if (recipes_[k].joint != joint)
+                    continue;
+                const double w = e.weight * scale * m_.parts[v.first_part + k].weight * by;
+                for (uint32_t x = 0; x < recipes_[k].count; ++x) {
+                    const Share& share = recipe_shares_[recipes_[k].first + x];
+                    uint32_t& at = share_at_[share.term];
+                    if (at == none) {
+                        at = static_cast<uint32_t>(shares_.size());
+                        if (!shares_.push_back(Share{share.term, 0.0f}))
+                            return false;
+                    }
+                    shares_[at].coefficient += static_cast<float>(w * share.coefficient);
+                }
+            }
+        }
+        for (uint32_t i = start; i < shares_.size(); ++i)
+            share_at_[shares_[i].term] = none;
+        return end_shares();
+    }
+    bool end_shares() { return share_starts_.push_back(static_cast<uint32_t>(shares_.size())); }
+
+    // Point's parts, its strongest joints' alone, into parts, and their shares; its normal, facing, in each joint's
+    // space where normal is set.
+    bool point_parts(uint32_t point, uint32_t facing, bool normal, Vector<Part>& parts) {
         sums_.clear();
         for (uint32_t i = weights_.starts[point]; i < weights_.starts[point + 1]; ++i) {
             const Entry& e = weights_.entries[i];
@@ -656,7 +1081,7 @@ class Rounder {
                 sl_mat34 inverse;
                 double n[3] = {};
                 if (invert(rest_[j.joint], inverse))
-                    rotate(inverse, normals_[point].at, n);
+                    rotate(inverse, normals_[facing].at, n);
                 const double length = std::sqrt(dot(n, n));
                 for (int c = 0; c < 3 && length > 0.0; ++c)
                     part.normal[c] = static_cast<float>(n[c] / length);
@@ -671,12 +1096,12 @@ class Rounder {
             part.weight = static_cast<float>(held);
             for (int c = 0; c < 3; ++c)
                 part.position[c] = static_cast<float>(j.moment[c] / total / held);
-            if (!parts.push_back(part))
+            if (!parts.push_back(part) || !add_shares(point, j.joint, 1.0 / total / held))
                 return false;
             if (held != w) {
                 part.weight = static_cast<float>(w - held);
                 part.position[0] = part.position[1] = part.position[2] = 0.0f;
-                if (!parts.push_back(part))
+                if (!parts.push_back(part) || !end_shares())
                     return false;
             }
         }
@@ -702,8 +1127,9 @@ class Rounder {
         Vector<Section> sections;
         if (!sections.assign(m_.sections.data(), m_.sections.size()) || !local.resize(m_.nodes.size(), none))
             return false;
+        if (!share_starts_.push_back(0u) || !share_at_.resize(m_.terms.size(), none))
+            return false;
         uint32_t termed = 0;
-        size_t face = 0;
         for (uint32_t at = 0; at < sections.size(); ++at) {
             const Section& from = m_.sections[at];
             Section& s = sections[at];
@@ -715,9 +1141,17 @@ class Rounder {
                     Vertex v = m_.vertices[from.first_vertex + i];
                     const uint32_t first = v.first_part;
                     v.first_part = static_cast<uint32_t>(parts.size());
-                    for (uint32_t k = 0; k < v.part_count; ++k)
+                    if (v.part_count != 0 && !recipes_of(from.first_vertex + i))
+                        return false;
+                    for (uint32_t k = 0; k < v.part_count; ++k) {
                         if (!parts.push_back(m_.parts[first + k]))
                             return false;
+                        for (uint32_t x = 0; k < recipes_.size() && x < recipes_[k].count; ++x)
+                            if (!shares_.push_back(recipe_shares_[recipes_[k].first + x]))
+                                return false;
+                        if (!end_shares())
+                            return false;
+                    }
                     termed += !(from.bits & strip_cpu) && !rigid(parts.data(), v) ? 1u : 0u;
                     if (!vertices.push_back(v))
                         return false;
@@ -733,8 +1167,9 @@ class Rounder {
             const bool normal = needs_normal(from.path, from.bits);
             s.vertex_count = s.index_count = 0;
             HashMap<OutKey, uint32_t> made;
-            for (; face < out_faces_.size() && out_faces_[face].section == at; ++face) {
-                const Face& f = out_faces_[face];
+            for (const Face& f : out_faces_) {
+                if (f.section != at)
+                    continue;
                 for (int k = 0; k < 3; ++k) {
                     Vertex v;
                     for (int c = 0; c < 4; ++c)
@@ -743,13 +1178,14 @@ class Rounder {
                     uint32_t colour;
                     std::memcpy(&colour, v.colour, sizeof colour);
                     const auto found = made.try_emplace(
-                        OutKey{f.points[k], colour, float_word(v.uv[0]), float_word(v.uv[1])}, s.vertex_count);
+                        OutKey{f.points[k], f.normals[k], colour, float_word(v.uv[0]), float_word(v.uv[1])},
+                        s.vertex_count);
                     if (!found.value)
                         return false;
                     if (found.inserted) {
                         v.value = value_of(f.points[k]);
                         v.first_part = static_cast<uint32_t>(parts.size());
-                        if (!point_parts(f.points[k], normal, parts))
+                        if (!point_parts(f.points[k], f.normals[k], normal, parts))
                             return false;
                         v.part_count = static_cast<uint32_t>(parts.size()) - v.first_part;
                         for (uint32_t p = v.first_part; p < parts.size(); ++p)
@@ -781,14 +1217,36 @@ class Rounder {
         m_.parts.swap(parts);
         m_.indices.swap(indices);
         m_.joint_maps.swap(maps);
+        m_.share_starts.swap(share_starts_);
+        m_.shares.swap(shares_);
         m_.counts.vertices = static_cast<uint32_t>(m_.vertices.size());
         m_.counts.triangles = static_cast<uint32_t>(m_.indices.size() / 3);
         m_.counts.term_vertices = termed;
         m_.flags |= smoothed_flag;
         uint64_t key = hash_combine(m_.key, 0x534D4F4F5448u); // "SMOOTH"
-        for (uint32_t v : {o_.steps, o_.cage_passes, float_word(o_.cage_amount), o_.max_joints,
-                           float_word(o_.sharp_angle), o_.sharp_faces})
+        for (uint32_t v :
+             {o_.steps, o_.cage_passes, float_word(o_.cage_amount), o_.max_joints, float_word(o_.sharp_angle),
+              o_.sharp_faces, o_.smooth_texcoords, o_.crisp_edge_count, o_.piece_count, o_.move_count})
             key = hash_combine(key, v);
+        for (uint32_t i = 0; i < o_.move_count; ++i) {
+            key = hash_combine(key, o_.moves[i].corner);
+            for (float c : o_.moves[i].by)
+                key = hash_combine(key, float_word(c));
+        }
+        for (uint32_t i = 0; i < 2 * o_.crisp_edge_count; ++i)
+            key = hash_combine(key, o_.crisp_edges[i]);
+        for (uint32_t i = 0; i < o_.piece_count; ++i) {
+            const sl_ninja_smooth_piece& p = o_.pieces[i];
+            key = hash_combine(hash_combine(key, p.corner), float_word(p.scale));
+            if (!p.positions)
+                continue;
+            for (uint32_t k = 0; k < 3 * p.vertex_count; ++k)
+                key = hash_combine(hash_combine(key, float_word(p.positions[k])), float_word(p.normals[k]));
+            for (uint32_t k = 0; k < 2 * p.vertex_count; ++k)
+                key = hash_combine(key, float_word(p.texcoords[k]));
+            for (uint32_t k = 0; k < p.index_count; ++k)
+                key = hash_combine(key, p.indices[k]);
+        }
         m_.key = key;
         return true;
     }
@@ -800,15 +1258,33 @@ class Rounder {
     Vector<sl_mat34> rest_;
     Vector<uint32_t> corner_of_; // per vertex
     Vector<Point> corners_, facing_;
-    Vector<uint32_t> source_; // per corner: the vertex it moves as
-    Vector<Face> faces_, out_faces_;
+    Vector<uint32_t> source_;        // per corner: the vertex it moves as
+    Vector<Face> faces_, out_faces_; // faces_: those rounded, once find_pieces took the others out
+    Vector<uint32_t> up_;            // per corner: towards the root of its connected piece
+    Vector<double> agree_;           // per root: below 0 where the piece is wound against its normals
+    Vector<uint32_t> piece_of_;      // per root: the option's piece, or none
+    Vector<Vector<Face>> piece_faces_;
+    bool invalid_ = false;
     Sharp sharp_;
     Matrix weights_;
     Vector<Point> normals_;
     Vector<JointSum> sums_;
+    Vector<Share> shares_; // per new part, by share_starts_
+    Vector<uint32_t> share_starts_;
+    Vector<uint32_t> share_at_; // per write: its share in the part being made, or none
+    Vector<uint32_t> chain_;
+    Vector<Recipe> recipes_; // of the vertex recipes_of was asked for last
+    Vector<Share> recipe_shares_;
+    Vector<uint8_t> still_; // no write moved or turned, for vertex_parts
 };
 
 } // namespace
+
+bool smooth_corners(sl_ninja_model& model, Vector<float>& corners, Vector<uint32_t>& triangles) {
+    sl_ninja_smooth options{};
+    options.steps = 1;
+    return Rounder(model, options).corners(corners, triangles);
+}
 
 Smoothed smooth_model(sl_ninja_model& model, const sl_ninja_smooth& options) {
     const Smoothed result = Rounder(model, options).run();

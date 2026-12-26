@@ -7,7 +7,8 @@
 // The layout, after a 32-byte header (magic, version, size, kind, flags, 0, key) and the counts' 25 words:
 //   the nodes: a count, then each node's 18 words;
 //   a chunk model: the joint count and the view joint, the terms, the values, the strips, the end state, the sections,
-//     the vertices, the parts, the indices and the joint maps, each list a count and then its records;
+//     the vertices, the parts, the indices and the joint maps, each list a count and then its records, and a rounded
+//     model's parts' shares;
 //   a Ginja model: the snapshots, the three runs' visits, the visit sections, the sections, then the 12 layouts, each
 //     its vertex and index counts, its vertices' words and its indices.
 // Each record's fields are listed in put() below, in their order; what the compile derives again is not written: the
@@ -640,6 +641,16 @@ void put_model(Out& o, const sl_ninja_model& m, uint32_t size) {
     o.count(m.joint_maps.size());
     for (uint32_t j : m.joint_maps)
         o.u32(j);
+    if (m.flags & smoothed_flag) {
+        o.count(m.share_starts.size());
+        for (uint32_t i : m.share_starts)
+            o.u32(i);
+        o.count(m.shares.size());
+        for (const Share& s : m.shares) {
+            o.u32(s.term);
+            o.f32(s.coefficient);
+        }
+    }
 }
 
 bool read_words(In& in, Vector<uint32_t>& v) {
@@ -657,6 +668,20 @@ bool check_nodes(const sl_ninja_model& m) {
         if (node.parent < -1 || node.parent >= static_cast<int32_t>(i) || (node.flags & ~SL_NINJA_MODEL_NODE_DRAWN))
             return false;
     }
+    return true;
+}
+
+// A rounded model's shares: each part's end to end, each of one of the model's writes.
+bool check_shares(const sl_ninja_model& m) {
+    if (m.share_starts.size() != m.parts.size() + 1 || m.share_starts[0] != 0 ||
+        m.share_starts.back() != m.shares.size())
+        return false;
+    for (size_t i = 0; i < m.parts.size(); ++i)
+        if (m.share_starts[i] > m.share_starts[i + 1])
+            return false;
+    for (const Share& s : m.shares)
+        if (s.term >= m.terms.size())
+            return false;
     return true;
 }
 
@@ -900,6 +925,15 @@ bool read_body(In& in, sl_ninja_model& m) {
     in.list(m.parts, part_bytes, [&](Part& p) { get(in, p); });
     read_words(in, m.indices);
     read_words(in, m.joint_maps);
+    if (m.flags & smoothed_flag) {
+        read_words(in, m.share_starts);
+        in.list(m.shares, 8, [&](Share& s) {
+            s.term = in.u32();
+            s.coefficient = in.f32();
+        });
+        if (!in.ok() || !check_shares(m))
+            return false;
+    }
     if (!in.done() || bad)
         return false;
     return check_nodes(m) && check_chunk(m);

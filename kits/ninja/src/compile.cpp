@@ -163,6 +163,7 @@ class Compiler {
     sl_ninja_model& m_;
     const sl_ninja_smooth* const smooth_; // NULL: the surface as the lists give it
     bool failed_ = false;
+    bool invalid_ = false; // the rounding's options do not fit the model
 
     // The draw's state, as the console's globals hold it through one tree.
     Vector<Slot> slots_;
@@ -227,7 +228,7 @@ sl_result Compiler::run(uint32_t address) {
     m_.end.bits = (blend_set_ ? strip_blend_set : 0u) | (material_set_ ? strip_material_set : 0u) |
                   (material_chunk_ ? strip_material_chunk : 0u) | mirror_;
     if (failed_ || !build())
-        return SL_ERROR_OUT_OF_MEMORY;
+        return invalid_ ? SL_ERROR_INVALID_ARGUMENT : SL_ERROR_OUT_OF_MEMORY;
     return SL_OK;
 }
 
@@ -700,7 +701,11 @@ bool Compiler::build() {
     m_.joint_count = count;
     if (needs_view_)
         m_.view_joint = m_.joint_count++;
-    if (!make_sections() || (smooth_ && smooth_model(m_, *smooth_) == Smoothed::out_of_memory) || !make_chunk_mesh(m_))
+    if (!make_sections())
+        return false;
+    const Smoothed smoothed = smooth_ ? smooth_model(m_, *smooth_) : Smoothed::left;
+    invalid_ = smoothed == Smoothed::invalid;
+    if (smoothed == Smoothed::out_of_memory || invalid_ || !make_chunk_mesh(m_))
         return false;
     m_.reads.reset();
     m_.runs.reset();
@@ -1493,8 +1498,32 @@ sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t 
     if (!smooth || !(smooth = SL_SIZED_READ(sl_ninja_smooth, smooth, &scratch)) || smooth->steps < 1 ||
         smooth->steps > 3 || smooth->cage_passes > 16 || !(smooth->cage_amount >= 0.0f) ||
         !(smooth->cage_amount <= 1.0f) || smooth->max_joints < 1 || smooth->max_joints > 32 ||
-        !(smooth->sharp_angle >= 0.0f) || !(smooth->sharp_angle <= 360.0f) || smooth->sharp_faces > 1)
+        !(smooth->sharp_angle >= 0.0f) || !(smooth->sharp_angle <= 360.0f) || smooth->sharp_faces > 1 ||
+        smooth->smooth_texcoords > 1 || (smooth->crisp_edge_count != 0 && !smooth->crisp_edges) ||
+        (smooth->piece_count != 0 && !smooth->pieces) || (smooth->move_count != 0 && !smooth->moves))
         return SL_ERROR_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < smooth->move_count; ++i)
+        for (float c : smooth->moves[i].by)
+            if (!std::isfinite(c))
+                return SL_ERROR_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < smooth->piece_count; ++i) {
+        const sl_ninja_smooth_piece& p = smooth->pieces[i];
+        if (!p.positions) {
+            if (!(p.scale > 0.0f) || !std::isfinite(p.scale))
+                return SL_ERROR_INVALID_ARGUMENT;
+            continue;
+        }
+        if (!p.normals || !p.texcoords || !p.indices || p.vertex_count == 0 || p.vertex_count > 0x10000 ||
+            p.index_count == 0 || p.index_count % 3 != 0 || p.index_count > 0x100000)
+            return SL_ERROR_INVALID_ARGUMENT;
+        for (uint32_t k = 0; k < p.vertex_count * 3; ++k)
+            if (!std::isfinite(p.positions[k]) || !std::isfinite(p.normals[k]) ||
+                (k < p.vertex_count * 2 && !std::isfinite(p.texcoords[k])))
+                return SL_ERROR_INVALID_ARGUMENT;
+        for (uint32_t k = 0; k < p.index_count; ++k)
+            if (p.indices[k] >= p.vertex_count)
+                return SL_ERROR_INVALID_ARGUMENT;
+    }
     return compile_chunk(source, address, flags, smooth, out);
 }
 

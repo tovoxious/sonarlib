@@ -453,6 +453,29 @@ typedef struct sl_ninja_model_counts {
 SL_API sl_result sl_ninja_compile_chunk(const sl_ninja_source* source, uint32_t address, uint32_t flags,
                                         sl_ninja_model** out);
 
+/** One connected piece of a model's surface that sl_ninja_compile_chunk_smooth does not round off: kept flat, or put in
+    place of another. */
+typedef struct sl_ninja_smooth_piece {
+    uint32_t corner; /**< any corner of the piece, as sl_ninja_smooth.crisp_edges numbers them */
+    float scale;     /**< without positions: the piece's size about its middle, 1 as it is; each triangle stays flat */
+    /** Another surface to draw in its place, 3 floats a vertex in the rest pose; NULL keeps the piece's own. It moves
+       as the piece's corners do: each vertex is the sum of them that gives its place, by weights that follow any affine
+        move, so a piece on one node stays on it. The piece's corners must not lie in one plane. */
+    const float* positions;
+    const float* normals;    /**< 3 floats a vertex, pointing out */
+    const float* texcoords;  /**< 2 floats a vertex, in the texture of the piece's first triangle */
+    uint32_t vertex_count;   /**< of the three */
+    const uint32_t* indices; /**< 3 a triangle, counterclockwise seen from outside */
+    uint32_t index_count;
+} sl_ninja_smooth_piece;
+
+/** A corner put elsewhere before the surface is rounded off, by so much in the rest pose. It moves with the nodes its
+    connected surface follows. */
+typedef struct sl_ninja_smooth_move {
+    uint32_t corner;
+    float by[3];
+} sl_ninja_smooth_move;
+
 /** How sl_ninja_compile_chunk_smooth rounds a model off. */
 typedef struct sl_ninja_smooth {
     uint32_t struct_size; /**< sizeof(sl_ninja_smooth) */
@@ -465,6 +488,17 @@ typedef struct sl_ninja_smooth {
                             tip, stays where it is; flat surface has 360. 0 keeps none */
     uint32_t sharp_faces; /**< 1: the triangles that meet at such a corner stay as they are, a whole claw; 0: they round
                              off */
+    uint32_t smooth_texcoords; /**< 1: texture coordinates are rounded off as the surface is, so that what is printed on
+                                    it bends with it, seams kept; 0: split in the middle */
+    /** Edges that stay crisp, as pairs of corners: they round off along themselves alone, and each side is shaded by
+        itself. The corners are numbered in the order the sections' vertices first reach them, those that meet in the
+        rest pose as one. A pair that is no edge does nothing. */
+    const uint32_t* crisp_edges;
+    uint32_t crisp_edge_count;           /**< pairs */
+    const sl_ninja_smooth_piece* pieces; /**< pieces not rounded off */
+    uint32_t piece_count;
+    const sl_ninja_smooth_move* moves; /**< corners put elsewhere before the surface is rounded off */
+    uint32_t move_count;
 } sl_ninja_smooth;
 
 /** sl_ninja_compile_chunk of a tree whose surface is then rounded off by Loop subdivision, its corners welded across
@@ -473,8 +507,12 @@ typedef struct sl_ninja_smooth {
     coordinates and colours are split in the middle; normals are the rounded surface's. Hidden nodes' sections and the
     CPU's are left as they are. The key takes the options in. A tree with nothing to round, or with a vertex that is
     not wholly its nodes', compiles as sl_ninja_compile_chunk compiles it, key included.
-    A rounded model has no console vertices to compare: sl_ninja_model_check_skin checks none of its vertices, and a
-    morph or a shape refuses it. */
+    A rounded model has no console vertices to compare: sl_ninja_model_check_skin checks none of its vertices. A morph
+    of one (sl_ninja_morph_create) takes its keys rounded or not, as a rounded model keeps its tree's records, and
+    moves each new vertex as it is a sum of the original corners'; its normals turn by the same sum, and so does a
+    shape (sl_ninja_shape_create). SL_ERROR_INVALID_ARGUMENT for a piece or an edge of a corner the model does not have,
+   two pieces of one surface, a surface that cannot take the piece's place, or a moved corner that is moved twice, of
+   such a piece or of a surface in one plane. */
 SL_API sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t address, uint32_t flags,
                                                const sl_ninja_smooth* smooth, sl_ninja_model** out);
 

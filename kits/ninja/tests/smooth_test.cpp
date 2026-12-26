@@ -5,6 +5,7 @@
 
 #include "chunk_lists.hpp"
 #include "compile.hpp"
+#include "frames.hpp"
 #include "sl_test.hpp"
 
 #include <cmath>
@@ -102,7 +103,7 @@ void tube_strips(Image& im) {
     }
     strips(im, 0x40, 0, {runs[0], runs[1], runs[2]});
 }
-Tube tube(Image& im) {
+Tube tube(Image& im, float wide = 1.0f) {
     const uint32_t a = object(im, 0), b = object(im, 0, 2, 0, 0);
     set_child(im, a, b);
     const uint32_t ma = model(im), mb = model(im);
@@ -111,15 +112,15 @@ Tube tube(Image& im) {
     const uint32_t va = im.at();
     for (uint32_t r = 0; r < 2; ++r)
         for (uint32_t k = 0; k < 4; ++k)
-            vertices_29(im, r * 4 + k, {{static_cast<float>(r), ring[k].y, ring[k].z}}, ring[k]);
+            vertices_29(im, r * 4 + k, {{static_cast<float>(r), wide * ring[k].y, wide * ring[k].z}}, ring[k]);
     for (uint16_t k = 0; k < 4; ++k)
-        vertices_2c(im, 0, 8, {{{2, ring[k].y, ring[k].z}, 128, k}}, ring[k]);
+        vertices_2c(im, 0, 8, {{{2, wide * ring[k].y, wide * ring[k].z}, 128, k}}, ring[k]);
     vertices_end(im);
     const uint32_t vb = im.at();
     for (uint16_t k = 0; k < 4; ++k)
-        vertices_2c(im, 1, 8, {{{0, ring[k].y, ring[k].z}, 128, k}}, ring[k]);
+        vertices_2c(im, 1, 8, {{{0, wide * ring[k].y, wide * ring[k].z}, 128, k}}, ring[k]);
     for (uint32_t k = 0; k < 4; ++k)
-        vertices_29(im, 12 + k, {{1, ring[k].y, ring[k].z}}, ring[k]);
+        vertices_29(im, 12 + k, {{1, wide * ring[k].y, wide * ring[k].z}}, ring[k]);
     vertices_end(im);
     const uint32_t p = im.at();
     tube_strips(im);
@@ -376,6 +377,348 @@ TEST_CASE("kit ninja smooth: a rounded model is written and read, and what canno
     CHECK_EQ(check.vertices, 0u);
     CHECK_EQ(check.over, 0u);
     sl_ninja_model_release(back);
+}
+
+// Every edge of the cube, its faces' diagonals not among them, for corners numbered as cube's strips first reach them.
+std::vector<uint32_t> box_edges(const sl_ninja_model* plain) {
+    const auto points = posed(plain);
+    std::vector<P> corners;
+    for (const P& p : points) {
+        bool seen = false;
+        for (const P& c : corners)
+            seen = seen || distance(c, p) < 1e-5f;
+        if (!seen)
+            corners.push_back(p);
+    }
+    std::vector<uint32_t> edges;
+    for (uint32_t a = 0; a < corners.size(); ++a)
+        for (uint32_t b = a + 1; b < corners.size(); ++b)
+            if (std::fabs(distance(corners[a], corners[b]) - 2.0f) < 1e-5f) {
+                edges.push_back(a);
+                edges.push_back(b);
+            }
+    return edges;
+}
+
+TEST_CASE("kit ninja smooth: a cube of crisp edges keeps its corners, its flat sides and their shading") {
+    Built b;
+    const uint32_t m = cube(b.image);
+    const Model plain(b, m, SL_NINJA_COMPILE_MODEL, nullptr);
+    const std::vector<uint32_t> edges = box_edges(plain.m);
+    REQUIRE_EQ(edges.size(), size_t{24});
+    sl_ninja_smooth o = options(2);
+    const Model round(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    o.crisp_edges = edges.data();
+    o.crisp_edge_count = 12;
+    const Model box(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(box.m->key != round.m->key);
+    CHECK_EQ(box.triangles(), 16 * 12u);
+    const auto points = posed(box.m), normals = posed(box.m, nullptr, true);
+    std::set<std::vector<int>> at, facing;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const P& p = points[i];
+        CHECK_NEAR(std::fmax(std::fabs(p.x), std::fmax(std::fabs(p.y), std::fabs(p.z))), 1.0f, 1e-5f);
+        const P& n = normals[i];
+        CHECK_NEAR(std::fmax(std::fabs(n.x), std::fmax(std::fabs(n.y), std::fabs(n.z))), 1.0f, 1e-4f);
+        CHECK_NEAR(p.x * n.x + p.y * n.y + p.z * n.z, 1.0f, 1e-4f);
+        facing.insert({static_cast<int>(std::lround(n.x)), static_cast<int>(std::lround(n.y)),
+                       static_cast<int>(std::lround(n.z))});
+        if (std::fabs(p.x) + std::fabs(p.y) + std::fabs(p.z) > 2.9999f)
+            at.insert({static_cast<int>(std::lround(p.x)), static_cast<int>(std::lround(p.y)),
+                       static_cast<int>(std::lround(p.z))});
+    }
+    CHECK_EQ(at.size(), size_t{8});
+    CHECK_EQ(facing.size(), size_t{6});
+}
+
+TEST_CASE("kit ninja smooth: a moved corner takes its new place and the others keep theirs") {
+    Built b;
+    const uint32_t m = cube(b.image);
+    const Model plain(b, m, SL_NINJA_COMPILE_MODEL, nullptr);
+    const std::vector<uint32_t> edges = box_edges(plain.m);
+    sl_ninja_smooth o = options(2);
+    o.crisp_edges = edges.data();
+    o.crisp_edge_count = 12;
+    const Model box(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    sl_ninja_smooth_move moves[2] = {{0, {0.25f, -0.5f, 0.125f}}, {0, {0.0f, 0.0f, 0.0f}}};
+    o.moves = moves;
+    o.move_count = 1;
+    const Model moved(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(moved.m->key != box.m->key);
+    const auto before = posed(box.m), after = posed(moved.m), corners = posed(plain.m);
+    const auto holds = [](const std::vector<P>& points, const P& at) {
+        for (const P& p : points)
+            if (distance(p, at) < 1e-5f)
+                return true;
+        return false;
+    };
+    const P from = corners[0], to{from.x + 0.25f, from.y - 0.5f, from.z + 0.125f};
+    CHECK(holds(before, from));
+    CHECK(!holds(after, from));
+    CHECK(holds(after, to));
+    for (const P& p : corners)
+        CHECK(distance(p, from) < 1e-5f || holds(after, p));
+    sl_ninja_model* made = nullptr;
+    o.move_count = 2; // the same corner twice
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &made), SL_ERROR_INVALID_ARGUMENT);
+    moves[1].corner = 8; // one it does not have
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &made), SL_ERROR_INVALID_ARGUMENT);
+}
+
+// Two cubes on two nodes, the second at x = 5.
+uint32_t two_cubes(Image& im) {
+    const uint32_t a = object(im, 0), c = object(im, 0, 5, 0, 0);
+    set_child(im, a, c);
+    const uint32_t ma = cube(im), mc = cube(im);
+    set_model(im, a, ma);
+    set_model(im, c, mc);
+    return a;
+}
+const float spike[4][3] = {{4.5f, 0, 0}, {5.5f, 0, 0}, {5, 0.5f, 0}, {5, 0, 0.75f}};
+const uint32_t spike_faces[12] = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+
+TEST_CASE("kit ninja smooth: a piece put in place of another leaves none of it and moves with its node") {
+    Built b;
+    const uint32_t root = two_cubes(b.image);
+    const float coords[4][2] = {{0, 0}, {1, 0}, {0, 1}, {0.25f, 0.5f}};
+    float out[4][3];
+    for (int i = 0; i < 4; ++i)
+        for (int c = 0; c < 3; ++c)
+            out[i][c] = c == 2 ? 1.0f : 0.0f;
+    sl_ninja_smooth o = options(2);
+    const Model round(b, root, 0, &o);
+    sl_ninja_smooth_piece piece{};
+    piece.corner = 8; // the second cube's first
+    piece.positions = spike[0];
+    piece.normals = out[0];
+    piece.texcoords = coords[0];
+    piece.vertex_count = 4;
+    piece.indices = spike_faces;
+    piece.index_count = 12;
+    o.pieces = &piece;
+    o.piece_count = 1;
+    const Model swapped(b, root, 0, &o);
+    CHECK(swapped.m->key != round.m->key);
+    CHECK_EQ(swapped.triangles(), 16 * 12u + 4u);
+    const auto nodes = bent(swapped.m);
+    const auto rest = posed(swapped.m), turned = posed(swapped.m, nodes.data());
+    std::vector<sl_mat34> still(2), at(2);
+    REQUIRE_EQ(sl_ninja_pose(swapped.m, nullptr, nullptr, still.data(), 2), 2u);
+    REQUIRE_EQ(sl_ninja_pose(swapped.m, nodes.data(), nullptr, at.data(), 2), 2u);
+    uint32_t found = 0;
+    for (size_t i = 0; i < rest.size(); ++i) {
+        if (rest[i].x < 3.0f)
+            continue;
+        ++found;
+        float nearest = 1e9f;
+        for (const auto& p : spike)
+            nearest = std::fmin(nearest, distance(rest[i], {p[0], p[1], p[2]}));
+        CHECK(nearest < 1e-4f);
+        const Vertex& v = swapped.m->vertices[i];
+        REQUIRE_EQ(v.part_count, 1u);
+        const Part& part = swapped.m->parts[v.first_part];
+        CHECK_EQ(part.joint, 1u);
+        CHECK_EQ(part.weight, 1.0f);
+        float p[3];
+        transform(at[1], part.position, p);
+        CHECK(distance(turned[i], {p[0], p[1], p[2]}) < 1e-5f);
+    }
+    CHECK_EQ(found, 4u);
+
+    // Kept: its own flat triangles, at twice their size about their middle.
+    piece = {};
+    piece.corner = 8;
+    piece.scale = 2.0f;
+    const Model kept(b, root, 0, &o);
+    CHECK_EQ(kept.triangles(), 16 * 12u + 12u);
+    const auto points = posed(kept.m), normals = posed(kept.m, nullptr, true);
+    for (size_t i = 0; i < points.size(); ++i)
+        if (points[i].x > 2.5f) {
+            const P q{points[i].x - 5, points[i].y, points[i].z};
+            CHECK(distance({std::fabs(q.x), std::fabs(q.y), std::fabs(q.z)}, {2, 2, 2}) < 1e-4f);
+            CHECK_NEAR(q.x * normals[i].x + q.y * normals[i].y + q.z * normals[i].z, 2.0f, 1e-3f);
+        }
+
+    // What it cannot do it refuses.
+    sl_ninja_model* none_made = nullptr;
+    piece.corner = 16;
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), root, 0, &o, &none_made), SL_ERROR_INVALID_ARGUMENT);
+    sl_ninja_smooth_piece both[2] = {};
+    both[0].corner = 8, both[0].scale = 1.0f;
+    both[1].corner = 9, both[1].scale = 1.0f;
+    o.pieces = both;
+    o.piece_count = 2;
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), root, 0, &o, &none_made), SL_ERROR_INVALID_ARGUMENT);
+    const uint32_t far_edge[2] = {0, 99};
+    o.piece_count = 0;
+    o.crisp_edges = far_edge;
+    o.crisp_edge_count = 1;
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), root, 0, &o, &none_made), SL_ERROR_INVALID_ARGUMENT);
+    CHECK(none_made == nullptr);
+}
+
+TEST_CASE("kit ninja smooth: rounded texture coordinates keep their seams and stay in the picture") {
+    Built b;
+    Image& im = b.image;
+    const uint32_t m = model(im), v = im.at();
+    // Three by three points on a flat square, the middle one's coordinates off their middle.
+    vertices_29(im, 0,
+                {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 1, 0}, {1, 1, 0}, {2, 1, 0}, {0, 2, 0}, {1, 2, 0}, {2, 2, 0}},
+                {0, 0, 1});
+    vertices_end(im);
+    const uint32_t p = im.at();
+    im.u16(8), im.u16(1);
+    strips(im, 0x41, 0,
+           {{0, 0, 0, 3, 0, 128, 1, 128, 0, 4, 176, 176, 2, 256, 0, 5, 256, 128},
+            {3, 0, 128, 6, 0, 256, 4, 176, 176, 7, 128, 256, 5, 256, 128, 8, 256, 256}},
+           3);
+    polygons_end(im);
+    set_lists(im, m, v, p);
+    sl_ninja_smooth o = options(2, 0);
+    const Model split(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    o.smooth_texcoords = 1;
+    const Model bends(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(bends.m->key != split.m->key);
+    REQUIRE_EQ(bends.m->vertices.size(), split.m->vertices.size());
+    const auto points = posed(bends.m);
+    float middle = 0.0f;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const Vertex& w = bends.m->vertices[i];
+        if (distance(points[i], {1, 1, 0}) < 1e-4f)
+            middle = w.uv[0];
+        if (std::fabs(points[i].x) < 1e-5f)
+            CHECK_NEAR(w.uv[0], 0.0f, 1e-6f);
+        if (std::fabs(points[i].y - 2.0f) < 1e-5f)
+            CHECK_NEAR(w.uv[1], 1.0f, 1e-6f);
+        CHECK((w.uv[0] >= 0.0f && w.uv[0] <= 1.0f && w.uv[1] >= 0.0f && w.uv[1] <= 1.0f));
+    }
+    CHECK(middle > 0.5f);
+    CHECK(middle < 176.0f / 256.0f - 0.02f);
+}
+
+TEST_CASE("kit ninja smooth: a morph of a rounded model draws the rounded model of the blended records") {
+    Library lib;
+    Draw draw;
+    Texture rgba;
+    Built b;
+    const uint32_t thin = tube(b.image).root, wide = tube(b.image, 1.5f).root, blend = tube(b.image, 1.125f).root;
+    const sl_ninja_smooth two = options(2);
+    for (const uint32_t flags : {0u, uint32_t{SL_NINJA_COMPILE_MOTION}}) {
+        const Model base(b, thin, flags, &two), expected(b, blend, flags, &two), same(b, thin, flags, nullptr),
+            grown(b, wide, flags, nullptr);
+        // As a game's package holds it: written and read back.
+        std::vector<uint8_t> bytes(sl_ninja_model_write(base.m, nullptr, 0));
+        REQUIRE_EQ(sl_ninja_model_write(base.m, bytes.data(), bytes.size()), bytes.size());
+        sl_ninja_model* stored = nullptr;
+        REQUIRE_EQ(sl_ninja_model_read(bytes.data(), bytes.size(), &stored), SL_OK);
+        for (const sl_ninja_model* from :
+             {static_cast<const sl_ninja_model*>(base.m), static_cast<const sl_ninja_model*>(stored)}) {
+            // A key may be rounded too, the base itself among them: its records are the tree's all the same.
+            const Model round_grown(b, wide, flags, &two);
+            const bool rounded_keys = from == stored;
+            const sl_ninja_model* keys[2] = {rounded_keys ? from : same.m, rounded_keys ? round_grown.m : grown.m};
+            sl_ninja_morph_desc md{};
+            md.base = from;
+            md.keys = keys;
+            md.key_count = 2;
+            md.flags = SL_NINJA_MORPH_NORMALIZE;
+            sl_ninja_morph* morph = nullptr;
+            REQUIRE_EQ(sl_ninja_morph_create(&md, &morph), SL_OK);
+            sl_ninja_morph_counts counts{};
+            CHECK_EQ(sl_ninja_morph_get_counts(morph, &counts), SL_OK);
+            CHECK_EQ(counts.unmatched_nodes, 0u);
+            CHECK(counts.vertices > 100u);
+            const auto nodes = bent(from);
+            std::vector<sl_mat34> at(2);
+            REQUIRE_EQ(sl_ninja_pose(from, nodes.data(), nullptr, at.data(), 2), 2u);
+            const float weights[2] = {0.75f, 0.25f};
+            sl_ninja_chunk_desc d{};
+            d.matrices = at.data();
+            d.matrix_count = 2;
+            d.textures = &rgba.entry;
+            d.texture_count = 1;
+            d.environment = &identity;
+            const Frame wanted(draw.get(), expected.m, d);
+            d.morph = morph;
+            d.morph_weights = weights;
+            d.morph_weight_count = 2;
+            const Frame drawn(draw.get(), from, d);
+            REQUIRE_EQ(wanted.result, SL_OK);
+            REQUIRE_EQ(drawn.result, SL_OK);
+            REQUIRE_EQ(drawn.capture().triangle_count, wanted.capture().triangle_count);
+            CHECK_EQ(drawn.capture().triangle_count, 16 * 24u);
+            float off = 0.0f;
+            for (uint32_t t = 0; t < drawn.capture().triangle_count; ++t)
+                for (int k = 0; k < 3; ++k)
+                    for (int c = 0; c < 3; ++c)
+                        off = std::fmax(off, std::fabs(drawn.capture().triangles[t].v[k].clip[c] -
+                                                       wanted.capture().triangles[t].v[k].clip[c]));
+            CHECK(off < 1e-4f);
+            sl_ninja_morph_destroy(morph);
+        }
+        sl_ninja_model_release(stored);
+    }
+}
+
+TEST_CASE("kit ninja smooth: a shape of a rounded model draws the rounded model of the blended keys") {
+    Library lib;
+    Draw draw;
+    Texture rgba;
+    Built b;
+    const uint32_t thin = tube(b.image).root, wide = tube(b.image, 1.5f).root, blend = tube(b.image, 1.125f).root;
+    const sl_ninja_smooth two = options(2);
+    const uint32_t flags = SL_NINJA_COMPILE_MOTION;
+    const Model base(b, thin, flags, &two), expected(b, blend, flags, &two), same(b, thin, flags, nullptr),
+        grown(b, wide, flags, nullptr);
+    // A face's motion: each node's records at frame 0 as they are, at frame 8 the wide tube's.
+    std::vector<float> records[2][2];
+    const Model* const sources[2] = {&same, &grown};
+    for (int k = 0; k < 2; ++k)
+        for (const Term& t : sources[k]->m->terms)
+            records[k][t.node].insert(records[k][t.node].end(), t.position, t.position + 3);
+    sl_ninja_shape_key keys[2][2];
+    sl_ninja_shape_row rows[2]{};
+    for (int n = 0; n < 2; ++n) {
+        keys[n][0] = {0, records[0][n].data()};
+        keys[n][1] = {8, records[1][n].data()};
+        rows[n].positions = keys[n];
+        rows[n].position_count = 2;
+    }
+    sl_ninja_shape_desc sd{};
+    sd.base = base.m;
+    sd.rows = rows;
+    sd.row_count = 2;
+    sl_ninja_shape* shape = nullptr;
+    REQUIRE_EQ(sl_ninja_shape_create(&sd, &shape), SL_OK);
+    float weights[2] = {};
+    REQUIRE_EQ(sl_ninja_shape_weights(shape, 2.0f, weights, 2), 2u);
+    CHECK_NEAR(weights[1], 0.25f, 1e-6f);
+    const auto nodes = bent(base.m);
+    std::vector<sl_mat34> at(2);
+    REQUIRE_EQ(sl_ninja_pose(base.m, nodes.data(), nullptr, at.data(), 2), 2u);
+    sl_ninja_chunk_desc d{};
+    d.matrices = at.data();
+    d.matrix_count = 2;
+    d.textures = &rgba.entry;
+    d.texture_count = 1;
+    d.environment = &identity;
+    const Frame wanted(draw.get(), expected.m, d);
+    d.morph = sl_ninja_shape_morph(shape);
+    d.morph_weights = weights;
+    d.morph_weight_count = 2;
+    const Frame drawn(draw.get(), base.m, d);
+    REQUIRE_EQ(wanted.result, SL_OK);
+    REQUIRE_EQ(drawn.result, SL_OK);
+    REQUIRE_EQ(drawn.capture().triangle_count, wanted.capture().triangle_count);
+    CHECK_EQ(drawn.capture().triangle_count, 16 * 24u);
+    float off = 0.0f;
+    for (uint32_t t = 0; t < drawn.capture().triangle_count; ++t)
+        for (int k = 0; k < 3; ++k)
+            for (int c = 0; c < 3; ++c)
+                off = std::fmax(off, std::fabs(drawn.capture().triangles[t].v[k].clip[c] -
+                                               wanted.capture().triangles[t].v[k].clip[c]));
+    CHECK(off < 1e-4f);
+    sl_ninja_shape_destroy(shape);
 }
 
 TEST_CASE("kit ninja smooth: bad options are refused") {

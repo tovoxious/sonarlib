@@ -21,9 +21,7 @@ namespace {
 using sonar::Vector;
 using sonar::ninja::Kind;
 using sonar::ninja::none;
-using sonar::ninja::Section;
 using sonar::ninja::Term;
-using sonar::ninja::Vertex;
 
 // A model's writes grouped by node, each node's in order: node n's are order[first[n]] to order[first[n + 1] - 1];
 // and each write's slot. make starts over each call.
@@ -65,16 +63,9 @@ bool alike(const sl_ninja_model& a, const Writes& wa, uint32_t i, const sl_ninja
     return x.kind == y.kind && x.add == y.add && x.layout == y.layout && wa.slot[i] == wb.slot[j];
 }
 
-// A part's move as a sum of its writes' moves, shares[first] to shares[first + count - 1]: each a write's move times
-// its coefficient.
-struct Recipe {
-    uint32_t joint = 0;
-    uint32_t first = 0, count = 0;
-};
-struct Share {
-    uint32_t term = 0;
-    float coefficient = 0.0f;
-};
+} // namespace
+
+namespace sonar::ninja {
 
 // The parts of a vertex as the compile makes them (compile.cpp, classify and add_writes), as recipes of their writes'
 // moves into parts, their shares into shares: each node's writes, the oldest node first, one part where they are at
@@ -185,10 +176,6 @@ bool vertex_parts(const sl_ninja_model& m, const Vertex& v, bool normal, bool no
     return true;
 }
 
-} // namespace
-
-namespace sonar::ninja {
-
 sl_result make_morph_core(sl_ninja_morph& morph, Vector<float>& deltas, Vector<uint8_t>& moved,
                           const Vector<uint8_t>& turns) {
     const sl_ninja_model* base = morph.base;
@@ -215,6 +202,29 @@ sl_result make_morph_core(sl_ninja_morph& morph, Vector<float>& deltas, Vector<u
         const bool with_normals = needs_normal(s.path, s.bits);
         for (uint32_t i = 0; i < s.vertex_count; ++i) {
             const Vertex& v = base->vertices[s.first_vertex + i];
+            if (base->flags & smoothed_flag) { // each part a sum of the original corners' writes (smooth.cpp)
+                bool any = false;
+                for (uint32_t r = v.first_part; r < v.first_part + v.part_count; ++r)
+                    for (uint32_t k = 0; k < morph.key_count; ++k) {
+                        const float* d = deltas.data() + static_cast<size_t>(k) * terms * 6;
+                        float* p = positions.data() + (static_cast<size_t>(k) * part_count + r) * 3;
+                        float* q = normals.data() + (static_cast<size_t>(k) * part_count + r) * 3;
+                        for (uint32_t x = base->share_starts[r]; x < base->share_starts[r + 1]; ++x) {
+                            const float* move = d + static_cast<size_t>(base->shares[x].term) * 6;
+                            for (int c = 0; c < 3; ++c) {
+                                p[c] += base->shares[x].coefficient * move[c];
+                                q[c] += with_normals ? base->shares[x].coefficient * move[3 + c] : 0.0f;
+                            }
+                        }
+                        for (int c = 0; c < 3; ++c) {
+                            if (!std::isfinite(p[c]) || !std::isfinite(q[c]))
+                                p[c] = q[c] = 0.0f;
+                            any = any || p[c] != 0.0f || q[c] != 0.0f;
+                        }
+                    }
+                counts.vertices += any ? 1u : 0u;
+                continue;
+            }
             bool inexact = false;
             if (!vertex_parts(*base, v, with_normals, normalize, moved.data(), turns.data(), chain, recipes, shares,
                               inexact))
@@ -296,8 +306,8 @@ sl_result sl_ninja_morph_create(const sl_ninja_morph_desc* desc, sl_ninja_morph*
     if (!desc || !(desc = SL_SIZED_READ(sl_ninja_morph_desc, desc, &scratch)))
         return SL_ERROR_INVALID_ARGUMENT;
     const sl_ninja_model* base = desc->base;
-    if (!base || base->ginja || (base->flags & smoothed_flag) || !desc->keys || desc->key_count == 0 ||
-        desc->key_count > SL_MESH_MAX_MORPH_TARGETS || (desc->flags & ~SL_NINJA_MORPH_NORMALIZE) != 0)
+    if (!base || base->ginja || !desc->keys || desc->key_count == 0 || desc->key_count > SL_MESH_MAX_MORPH_TARGETS ||
+        (desc->flags & ~SL_NINJA_MORPH_NORMALIZE) != 0)
         return SL_ERROR_INVALID_ARGUMENT;
     for (uint32_t k = 0; k < desc->key_count; ++k) {
         const sl_ninja_model* key = desc->keys[k];

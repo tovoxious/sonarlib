@@ -32,6 +32,18 @@ struct sl_ninja_morph {
 
 namespace sonar::ninja {
 
+// A part's move as a sum of its writes' moves, shares[first] to shares[first + count - 1]: each a write's move times
+// its coefficient.
+struct Recipe {
+    uint32_t joint = 0;
+    uint32_t first = 0, count = 0;
+};
+
+// The parts of a vertex as the compile makes them, as recipes of its writes' moves (morph.cpp).
+bool vertex_parts(const sl_ninja_model& m, const Vertex& v, bool normal, bool normalize, const uint8_t* moved,
+                  const uint8_t* turns, Vector<uint32_t>& chain, Vector<Recipe>& parts, Vector<Share>& shares,
+                  bool& inexact);
+
 // Makes morph's core meshes and model, of its base's sections with a target per key, and counts its vertices,
 // cpu_vertices and spread_vertices, from deltas (key by key, each of the base's writes' move, its position's then its
 // normal's: morph.key_count * terms * 6 floats), moved and turns (per write: 1 where a key moves it, and where a key

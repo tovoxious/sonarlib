@@ -5,7 +5,6 @@
 // a node's writes in that order (compile.cpp, run_vertex_list), one a record, so write i of a node is record i: each
 // key moves it from the base's record to the key's. Channels of the same frames share targets, so a frame's weights are
 // the two keys' around it (find_motion_key_interval) and add up to 1, and the base's records weigh nothing in the draw.
-#include "smooth.hpp"
 #include "morph.hpp"
 
 #include <sonar/base/memory.hpp>
@@ -94,8 +93,7 @@ sl_result sl_ninja_shape_create(const sl_ninja_shape_desc* desc, sl_ninja_shape*
     if (!desc || !(desc = SL_SIZED_READ(sl_ninja_shape_desc, desc, &scratch)))
         return SL_ERROR_INVALID_ARGUMENT;
     const sl_ninja_model* base = desc->base;
-    if (!base || base->ginja || (base->flags & sonar::ninja::smoothed_flag) ||
-        (base->flags & SL_NINJA_COMPILE_MOTION) == 0 || (!desc->rows && desc->row_count != 0) ||
+    if (!base || base->ginja || (base->flags & SL_NINJA_COMPILE_MOTION) == 0 || (!desc->rows && desc->row_count != 0) ||
         (desc->flags & ~SL_NINJA_MORPH_NORMALIZE) != 0)
         return SL_ERROR_INVALID_ARGUMENT;
     // Each node's row: the walk's nodes without SL_NINJA_EVAL_SHAPE_SKIP take the rows in order.
