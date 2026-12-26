@@ -504,6 +504,20 @@ typedef struct sl_ninja_smooth_fur {
     uint32_t hair_count;               /**< 1 or more */
 } sl_ninja_smooth_fur;
 
+/** A corner's texture coordinates put elsewhere, in every triangle that meets there: where the original's lie off the
+    edge of what is painted, which shows as a dark line. */
+typedef struct sl_ninja_smooth_skin {
+    uint32_t corner;
+    float by[2];
+} sl_ninja_smooth_skin;
+
+/** The triangles that meet at a corner lit as if they leaned towards a direction: it is added to their normals in the
+    rest pose, which are made unit length again. For what a rounded surface's own normals leave darker than it was. */
+typedef struct sl_ninja_smooth_light {
+    uint32_t corner;
+    float towards[3]; /**< its length says how much: 1 is as much as the surface's own */
+} sl_ninja_smooth_light;
+
 /** How sl_ninja_compile_chunk_smooth rounds a model off. */
 typedef struct sl_ninja_smooth {
     uint32_t struct_size; /**< sizeof(sl_ninja_smooth) */
@@ -529,7 +543,13 @@ typedef struct sl_ninja_smooth {
     uint32_t move_count;
     const sl_ninja_smooth_lining* linings; /**< one a surface at most */
     uint32_t lining_count;
-    const sl_ninja_smooth_fur* fur; /**< NULL: none */
+    const sl_ninja_smooth_fur* fur;    /**< NULL: none */
+    const sl_ninja_smooth_skin* skins; /**< each corner once */
+    uint32_t skin_count;
+    const sl_ninja_smooth_light* lights; /**< each corner once */
+    uint32_t light_count;
+    const uint32_t* blunts; /**< corners that round off however little surface they have, such as a furry peak */
+    uint32_t blunt_count;
 } sl_ninja_smooth;
 
 /** sl_ninja_compile_chunk of a tree whose surface is then rounded off by Loop subdivision, its corners welded across

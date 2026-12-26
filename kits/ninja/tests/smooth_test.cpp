@@ -227,6 +227,33 @@ TEST_CASE("kit ninja smooth: corners under the sharp angle keep their place, and
         CHECK(distance(plain[i], open[i]) < 1e-6f);
 }
 
+TEST_CASE("kit ninja smooth: a blunt corner rounds off as if it were not under the sharp angle") {
+    Built b;
+    const uint32_t m = cube(b.image);
+    sl_ninja_smooth o = options(2);
+    const Model round(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    o.sharp_angle = 300.0f; // more than the 270 of a cube's corner
+    o.sharp_faces = 1;
+    const Model sharp(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    uint32_t all[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    o.blunts = all;
+    o.blunt_count = 8;
+    const Model blunt(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(blunt.m->key != sharp.m->key);
+    const auto is = posed(blunt.m), want = posed(round.m), kept = posed(sharp.m);
+    REQUIRE(is.size() == want.size());
+    float most = 0.0f, moved = 0.0f;
+    for (size_t i = 0; i < is.size(); ++i) {
+        most = std::max(most, distance(is[i], want[i]));
+        moved = std::max(moved, distance(kept[i], want[i]));
+    }
+    CHECK(most < 1e-5f);
+    CHECK(moved > 0.05f);
+    all[7] = 8; // one it does not have
+    sl_ninja_model* made = nullptr;
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &made), SL_ERROR_INVALID_ARGUMENT);
+}
+
 TEST_CASE("kit ninja smooth: rounding and bending come to the same in either order") {
     Built b;
     const Tube t = tube(b.image);
@@ -707,6 +734,55 @@ TEST_CASE(
         CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &none_made),
                  SL_ERROR_INVALID_ARGUMENT);
     }
+}
+
+TEST_CASE("kit ninja smooth: a corner's skin slides, and the triangles at a lit corner lean towards the light") {
+    Built b;
+    const uint32_t m = textured_square(b.image);
+    sl_ninja_smooth o = options(2);
+    const Model plain(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    const sl_ninja_smooth_skin skins[2] = {{0, {0.25f, -0.5f}}, {0, {0.0f, 0.0f}}};
+    o.skins = skins;
+    o.skin_count = 1;
+    const Model slid(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(slid.m->key != plain.m->key);
+    REQUIRE(slid.m->vertices.size() == plain.m->vertices.size());
+    float most[2] = {}, least = 1.0f;
+    for (size_t i = 0; i < slid.m->vertices.size(); ++i) {
+        const float du = slid.m->vertices[i].uv[0] - plain.m->vertices[i].uv[0];
+        const float dv = slid.m->vertices[i].uv[1] - plain.m->vertices[i].uv[1];
+        CHECK_NEAR(dv, -2.0f * du, 1e-5f); // all of them by a share of the corner's
+        most[0] = std::max(most[0], du);
+        most[1] = std::min(most[1], dv);
+        least = std::min(least, du);
+    }
+    CHECK_NEAR(most[0], 0.25f, 1e-5f);
+    CHECK_NEAR(most[1], -0.5f, 1e-5f);
+    CHECK_NEAR(least, 0.0f, 1e-5f);
+    sl_ninja_model* made = nullptr;
+    o.skin_count = 2; // the same corner twice
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &made), SL_ERROR_INVALID_ARGUMENT);
+    o.skin_count = 0;
+
+    const auto normal_of = [](const sl_ninja_model* model, size_t i) {
+        const auto& part = model->parts[model->vertices[i].first_part];
+        return P{part.normal[0], part.normal[1], part.normal[2]};
+    };
+    sl_ninja_smooth_light lights[1] = {{0, {1.0f, 0.0f, 0.0f}}};
+    o.lights = lights;
+    o.light_count = 1;
+    const Model lit(b, m, SL_NINJA_COMPILE_MODEL, &o);
+    CHECK(lit.m->key != plain.m->key);
+    float lean = 0.0f;
+    for (size_t i = 0; i < lit.m->vertices.size(); ++i) {
+        const P was = normal_of(plain.m, i), is = normal_of(lit.m, i);
+        CHECK_NEAR(is.x * is.x + is.y * is.y + is.z * is.z, 1.0f, 1e-4f);
+        CHECK(is.x >= was.x - 1e-5f);
+        lean = std::max(lean, is.x - was.x);
+    }
+    CHECK_NEAR(lean, std::sqrt(0.5f), 1e-3f); // half way between the flat square's own and the light's
+    lights[0].corner = 99;
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), m, SL_NINJA_COMPILE_MODEL, &o, &made), SL_ERROR_INVALID_ARGUMENT);
 }
 
 TEST_CASE("kit ninja smooth: fur is kept by the store") {

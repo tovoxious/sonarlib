@@ -16,8 +16,8 @@
 namespace sonar::ninja {
 namespace {
 
-constexpr float weld_distance = 0.005f;       // corners nearer than this in the rest pose are one
-constexpr double cell = 0.01;                 // the weld's grid, whose neighbours a corner searches
+constexpr float weld_distance = 0.012f;       // corners nearer than this in the rest pose are one
+constexpr double cell = 0.015;                // the weld's grid, whose neighbours a corner searches
 constexpr float whole_tolerance = 0.05f;      // how far a vertex's weights may sum from 1 and be taken as 1
 constexpr uint64_t triangle_limit = 1u << 22; // of the rounded model
 
@@ -384,7 +384,7 @@ class Rounder {
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
         if (failed_ || !weld() || !gather_faces())
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
-        if (!find_pieces() || !shape() || !comb() || !add_linings() || !add_pieces() || !write())
+        if (!slide_skins() || !find_pieces() || !shape() || !comb() || !add_linings() || !add_pieces() || !write())
             return invalid_ ? Smoothed::invalid : Smoothed::out_of_memory;
         return Smoothed::done;
     }
@@ -514,6 +514,31 @@ class Rounder {
         return true;
     }
 
+    // The corners' skins put where the options say, and which corners' faces they light.
+    bool slide_skins() {
+        Vector<uint32_t> skin_of;
+        if (!skin_of.resize(corners_.size(), none) || !light_of_.resize(corners_.size(), none))
+            return false;
+        for (uint32_t i = 0; i < o_.skin_count; ++i) {
+            if (o_.skins[i].corner >= corners_.size() || skin_of[o_.skins[i].corner] != none)
+                return refuse();
+            skin_of[o_.skins[i].corner] = i;
+        }
+        for (uint32_t i = 0; i < o_.blunt_count; ++i)
+            if (o_.blunts[i] >= corners_.size())
+                return refuse();
+        for (uint32_t i = 0; i < o_.light_count; ++i) {
+            if (o_.lights[i].corner >= corners_.size() || light_of_[o_.lights[i].corner] != none)
+                return refuse();
+            light_of_[o_.lights[i].corner] = i;
+        }
+        for (Face& f : faces_)
+            for (int k = 0; k < 3; ++k)
+                for (int c = 0; c < 2 && skin_of[f.points[k]] != none; ++c)
+                    f.uv[k][c] += o_.skins[skin_of[f.points[k]]].by[c];
+        return true;
+    }
+
     bool gather_faces() {
         for (uint32_t at = 0; at < m_.sections.size(); ++at) {
             const Section& s = m_.sections[at];
@@ -573,6 +598,8 @@ class Rounder {
                 if (*uses.find(edge_key(a, b)) != 2)
                     sharp_.points[a] = sharp_.points[b] = 0;
             }
+        for (uint32_t i = 0; i < o_.blunt_count; ++i)
+            sharp_.points[o_.blunts[i]] = 0;
         if (!o_.sharp_faces)
             return true;
         Vector<uint8_t> tips;
@@ -661,9 +688,15 @@ class Rounder {
             const double turn = turn_of(from);
             double normal[3];
             cross_of(place[f.points[0]], place[f.points[1]], place[f.points[2]], normal);
+            for (double& c : normal)
+                c *= turn;
+            const double size = std::sqrt(dot(normal, normal));
+            for (uint32_t p : from.points)
+                for (int c = 0; c < 3 && light_of_[p] != none; ++c)
+                    normal[c] += size * o_.lights[light_of_[p]].towards[c];
             for (uint32_t p : f.normals)
                 for (int c = 0; c < 3; ++c)
-                    normals_[p].at[c] += turn * normal[c];
+                    normals_[p].at[c] += normal[c];
         }
         for (Point& n : normals_)
             make_unit(n);
@@ -1492,6 +1525,18 @@ class Rounder {
             for (float c : o_.moves[i].by)
                 key = hash_combine(key, float_word(c));
         }
+        for (uint32_t i = 0; i < o_.skin_count; ++i) {
+            key = hash_combine(hash_combine(key, 0x534B494Eu), o_.skins[i].corner); // "SKIN"
+            for (float c : o_.skins[i].by)
+                key = hash_combine(key, float_word(c));
+        }
+        for (uint32_t i = 0; i < o_.light_count; ++i) {
+            key = hash_combine(hash_combine(key, 0x4C495445u), o_.lights[i].corner); // "LITE"
+            for (float c : o_.lights[i].towards)
+                key = hash_combine(key, float_word(c));
+        }
+        for (uint32_t i = 0; i < o_.blunt_count; ++i)
+            key = hash_combine(hash_combine(key, 0x424C4E54u), o_.blunts[i]); // "BLNT"
         for (uint32_t i = 0; i < 2 * o_.crisp_edge_count; ++i)
             key = hash_combine(key, o_.crisp_edges[i]);
         for (uint32_t i = 0; i < o_.piece_count; ++i) {
@@ -1517,6 +1562,7 @@ class Rounder {
     Vector<sl_mat34> rest_;
     Vector<uint32_t> corner_of_; // per vertex
     Vector<Point> corners_, facing_;
+    Vector<uint32_t> light_of_;      // per corner: the option that lights its faces, or none
     Vector<uint32_t> source_;        // per corner: the vertex it moves as
     Vector<Face> faces_, out_faces_; // faces_: those rounded, once find_pieces took the others out
     Vector<uint32_t> up_;            // per corner: towards the root of its connected piece

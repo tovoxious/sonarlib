@@ -1501,7 +1501,8 @@ sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t 
         !(smooth->sharp_angle >= 0.0f) || !(smooth->sharp_angle <= 360.0f) || smooth->sharp_faces > 1 ||
         smooth->smooth_texcoords > 1 || (smooth->crisp_edge_count != 0 && !smooth->crisp_edges) ||
         (smooth->piece_count != 0 && !smooth->pieces) || (smooth->move_count != 0 && !smooth->moves) ||
-        (smooth->lining_count != 0 && !smooth->linings))
+        (smooth->skin_count != 0 && !smooth->skins) || (smooth->light_count != 0 && !smooth->lights) ||
+        (smooth->blunt_count != 0 && !smooth->blunts) || (smooth->lining_count != 0 && !smooth->linings))
         return SL_ERROR_INVALID_ARGUMENT;
     for (uint32_t i = 0; i < smooth->lining_count; ++i)
         if (!(smooth->linings[i].depth > 0.0f) || !std::isfinite(smooth->linings[i].depth) ||
@@ -1517,6 +1518,14 @@ sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t 
             if (!(fur->hairs[i].share >= 0.0f) || !(fur->hairs[i].share <= 1.0f))
                 return SL_ERROR_INVALID_ARGUMENT;
     }
+    for (uint32_t i = 0; i < smooth->skin_count; ++i)
+        for (float c : smooth->skins[i].by)
+            if (!std::isfinite(c))
+                return SL_ERROR_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < smooth->light_count; ++i)
+        for (float c : smooth->lights[i].towards)
+            if (!std::isfinite(c))
+                return SL_ERROR_INVALID_ARGUMENT;
     for (uint32_t i = 0; i < smooth->move_count; ++i)
         for (float c : smooth->moves[i].by)
             if (!std::isfinite(c))
