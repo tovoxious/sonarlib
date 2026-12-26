@@ -9,6 +9,7 @@
 #include "chunk_lists.hpp"
 #include "compile.hpp"
 #include "frames.hpp"
+#include "smooth.hpp"
 #include "sl_test.hpp"
 
 #include <algorithm>
@@ -323,6 +324,43 @@ TEST_CASE("kit ninja: a textured strip's blend, depth writes and alpha test foll
             CHECK_EQ(t[0]->v[k].texcoord[0][1], v.uv[1]);
         }
     }
+}
+
+TEST_CASE("kit ninja: a rounded model's CMPR edge is cut, not blended, unless the material shows through") {
+    Library lib;
+    Draw draw;
+    Built b;
+    const uint32_t root = textured_model(b.image, 0x08 | 0x01);
+    sl_ninja_smooth o{};
+    o.struct_size = sizeof o;
+    o.steps = 1;
+    o.max_joints = 12;
+    sl_ninja_model* rounded = nullptr;
+    REQUIRE_EQ(sl_ninja_compile_chunk_smooth(b.src(), root, SL_NINJA_COMPILE_MODEL, &o, &rounded), SL_OK);
+    REQUIRE(rounded->flags & smoothed_flag);
+    Texture cmpr(SL_GX_TF_CMPR), rgba;
+    const sl_mat34 matrices[1] = {identity};
+    struct Row {
+        const Texture* texture;
+        uint32_t flags;
+        uint8_t alpha;
+        bool cut;
+    };
+    const Row rows[] = {{&cmpr, 0, 255, true}, {&cmpr, 0, 128, false}, {&rgba, SL_NINJA_DRAW_ALPHA, 255, false}};
+    for (const Row& r : rows) {
+        sl_ninja_chunk_desc d = chunk_desc(rounded, matrices, &r.texture->entry, 1);
+        d.start.blend = 0x2500;
+        d.start.material[3] = r.alpha;
+        d.flags = r.flags;
+        Frame f(draw.get(), rounded, d);
+        REQUIRE_EQ(f.result, SL_OK);
+        REQUIRE_EQ(f.draws(), 1u);
+        const sl_capture_draw& x = f.draw(0);
+        CHECK_EQ(x.material.blend, r.cut ? SL_BLEND_OPAQUE : SL_BLEND_CUSTOM);
+        CHECK_EQ(x.combiner.alpha_ref[0], r.cut ? 0x9F : 0x30);
+        CHECK_EQ(x.material.flags, 0u); // depth written either way
+    }
+    sl_ninja_model_release(rounded);
 }
 
 TEST_CASE("kit ninja: a pass leaves out the textured strips of the other pass, never a 0x40 strip") {

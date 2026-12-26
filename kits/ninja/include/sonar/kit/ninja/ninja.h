@@ -476,6 +476,15 @@ typedef struct sl_ninja_smooth_move {
     float by[3];
 } sl_ninja_smooth_move;
 
+/** An inside for an open surface that is drawn from both sides, such as hair: the surface again, depth further in, and
+    facing in, so that what is seen of its inside is lit as an inside. Without one it is lit as the outside is. */
+typedef struct sl_ninja_smooth_lining {
+    uint32_t corner; /**< any corner of the surface, which must be rounded off and not flat */
+    float depth;     /**< in the rest pose, more than 0 */
+    float facing[3]; /**< what all of it is lit as facing in the rest pose, such as down, for an inside that light never
+                          reaches; 0s: each point faces in */
+} sl_ninja_smooth_lining;
+
 /** How sl_ninja_compile_chunk_smooth rounds a model off. */
 typedef struct sl_ninja_smooth {
     uint32_t struct_size; /**< sizeof(sl_ninja_smooth) */
@@ -499,6 +508,8 @@ typedef struct sl_ninja_smooth {
     uint32_t piece_count;
     const sl_ninja_smooth_move* moves; /**< corners put elsewhere before the surface is rounded off */
     uint32_t move_count;
+    const sl_ninja_smooth_lining* linings; /**< one a surface at most */
+    uint32_t lining_count;
 } sl_ninja_smooth;
 
 /** sl_ninja_compile_chunk of a tree whose surface is then rounded off by Loop subdivision, its corners welded across

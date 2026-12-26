@@ -375,7 +375,7 @@ class Rounder {
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
         if (failed_ || !weld() || !gather_faces())
             return failed_ ? Smoothed::out_of_memory : Smoothed::left;
-        if (!find_pieces() || !shape() || !add_pieces() || !write())
+        if (!find_pieces() || !shape() || !add_linings() || !add_pieces() || !write())
             return invalid_ ? Smoothed::invalid : Smoothed::out_of_memory;
         return Smoothed::done;
     }
@@ -881,6 +881,113 @@ class Rounder {
         return true;
     }
 
+    // The surfaces' linings: each new point again, further in along its normal by the least change of its weights that
+    // puts it there, as add_other's, and the faces turned over.
+    bool add_linings() {
+        const size_t faces = out_faces_.size();
+        const auto points = weights_.rows();
+        Vector<uint32_t> roots;
+        for (uint32_t i = 0; i < o_.lining_count; ++i) {
+            if (o_.linings[i].corner >= corners_.size())
+                return refuse();
+            const uint32_t root = root_of(up_, o_.linings[i].corner);
+            for (uint32_t r : roots)
+                if (r == root)
+                    return refuse();
+            if (!roots.push_back(root))
+                return false;
+            const float* facing = o_.linings[i].facing;
+            const bool given = facing[0] != 0.0f || facing[1] != 0.0f || facing[2] != 0.0f;
+            Vector<uint32_t> own, made, turned;
+            Point middle;
+            for (uint32_t p = 0; p < corners_.size(); ++p) {
+                if (root_of(up_, p) != root)
+                    continue;
+                if (!own.push_back(p))
+                    return false;
+                for (int c = 0; c < 3; ++c)
+                    middle.at[c] += corners_[p].at[c];
+            }
+            for (double& c : middle.at)
+                c /= static_cast<double>(own.size());
+            double inverse[3][3];
+            if (!spread_of(own, middle, inverse))
+                return refuse();
+            if (!made.resize(points, none) || !turned.resize(normals_.size(), none))
+                return false;
+            // Each point goes in along the sum of its faces' normals, both sides' at a crisp edge.
+            Vector<Point> in;
+            if (!in.resize(points))
+                return false;
+            bool any = false;
+            for (size_t f = 0; f < faces; ++f)
+                if (root_of(up_, faces_[f >> (2 * o_.steps)].points[0]) == root) {
+                    any = true;
+                    for (int k = 0; k < 3; ++k)
+                        for (int c = 0; c < 3; ++c)
+                            in[out_faces_[f].points[k]].at[c] += normals_[out_faces_[f].normals[k]].at[c];
+                }
+            if (!any) // a piece that is not rounded off
+                return refuse();
+            for (size_t at = 0; at < faces; ++at) {
+                if (root_of(up_, faces_[at >> (2 * o_.steps)].points[0]) != root)
+                    continue;
+                Face f = out_faces_[at];
+                for (int k = 0; k < 3; ++k) {
+                    uint32_t& p = made[f.points[k]];
+                    if (p == none) {
+                        make_unit(in[f.points[k]]);
+                        p = weights_.rows();
+                        if (!add_inner(f.points[k], in[f.points[k]], o_.linings[i].depth, own, middle, inverse))
+                            return false;
+                    }
+                    uint32_t& n = turned[f.normals[k]];
+                    if (n == none) {
+                        n = static_cast<uint32_t>(normals_.size());
+                        Point back;
+                        for (int c = 0; c < 3; ++c)
+                            back.at[c] = given ? double{o_.linings[i].facing[c]} : -normals_[f.normals[k]].at[c];
+                        make_unit(back);
+                        if (!normals_.push_back(back))
+                            return false;
+                    }
+                    f.points[k] = p;
+                    f.normals[k] = n;
+                }
+                std::swap(f.points[1], f.points[2]);
+                std::swap(f.normals[1], f.normals[2]);
+                for (int c = 0; c < 2; ++c)
+                    std::swap(f.uv[1][c], f.uv[2][c]);
+                for (int c = 0; c < 4; ++c)
+                    std::swap(f.colour[1][c], f.colour[2][c]);
+                if (!out_faces_.push_back(f))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    // Point again, depth against normal from it, as a new row of weights.
+    bool add_inner(uint32_t point, const Point& normal, double depth, const Vector<uint32_t>& own, const Point& middle,
+                   const double (&inverse)[3][3]) {
+        double by[3] = {};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                by[r] -= inverse[r][c] * normal.at[c] * depth;
+        const uint32_t first = weights_.starts[point], last = weights_.starts[point + 1];
+        for (uint32_t p : own) {
+            double w = 0.0;
+            for (int c = 0; c < 3; ++c)
+                w += by[c] * (corners_[p].at[c] - middle.at[c]);
+            for (uint32_t k = first; k < last; ++k)
+                if (weights_.entries[k].column == p)
+                    w += weights_.entries[k].weight;
+            if (!weights_.entries.push_back(Entry{p, w}))
+                return false;
+        }
+        return weights_.end_row();
+    }
+
     // The pieces that are not rounded off, after the others' new faces.
     bool add_pieces() {
         for (uint32_t i = 0; i < o_.piece_count; ++i) {
@@ -1228,6 +1335,11 @@ class Rounder {
              {o_.steps, o_.cage_passes, float_word(o_.cage_amount), o_.max_joints, float_word(o_.sharp_angle),
               o_.sharp_faces, o_.smooth_texcoords, o_.crisp_edge_count, o_.piece_count, o_.move_count})
             key = hash_combine(key, v);
+        for (uint32_t i = 0; i < o_.lining_count; ++i) {
+            key = hash_combine(hash_combine(key, o_.linings[i].corner), float_word(o_.linings[i].depth));
+            for (float c : o_.linings[i].facing)
+                key = hash_combine(key, float_word(c));
+        }
         for (uint32_t i = 0; i < o_.move_count; ++i) {
             key = hash_combine(key, o_.moves[i].corner);
             for (float c : o_.moves[i].by)

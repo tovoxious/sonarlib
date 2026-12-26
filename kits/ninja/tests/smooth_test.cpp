@@ -557,6 +557,68 @@ TEST_CASE("kit ninja smooth: a piece put in place of another leaves none of it a
     CHECK(none_made == nullptr);
 }
 
+TEST_CASE("kit ninja smooth: a lining is the surface again, further in and facing in, and bends with it") {
+    Built b;
+    const Tube t = tube(b.image);
+    sl_ninja_smooth o = options(2);
+    const Model plain(b, t.root, 0, &o);
+    sl_ninja_smooth_lining lining{0, 0.125f, {}};
+    o.linings = &lining;
+    o.lining_count = 1;
+    const Model lined(b, t.root, 0, &o);
+    CHECK(lined.m->key != plain.m->key);
+    CHECK_EQ(lined.triangles(), 2 * plain.triangles());
+    REQUIRE_EQ(lined.m->vertices.size(), 2 * plain.m->vertices.size());
+    const size_t n = plain.m->vertices.size();
+    const auto rest = posed(lined.m), normals = posed(lined.m, nullptr, true);
+    for (size_t i = 0; i < n; ++i) {
+        float nearest = 1e9f;
+        for (size_t k = 0; k < 2 * n; ++k) {
+            const P in{rest[i].x - 0.125f * normals[i].x, rest[i].y - 0.125f * normals[i].y,
+                       rest[i].z - 0.125f * normals[i].z};
+            const P back{normals[k].x + normals[i].x, normals[k].y + normals[i].y, normals[k].z + normals[i].z};
+            nearest = std::fmin(nearest, distance(rest[k], in) + distance(back, {0, 0, 0}));
+        }
+        CHECK(nearest < 1e-3f);
+    }
+    // Bent, it stays by the surface.
+    const auto nodes = bent(lined.m);
+    const auto turned = posed(lined.m, nodes.data());
+    for (size_t k = n; k < 2 * n; ++k) {
+        float nearest = 1e9f;
+        for (size_t i = 0; i < n; ++i)
+            nearest = std::fmin(nearest, distance(turned[k], turned[i]));
+        CHECK(nearest < 0.3f);
+    }
+    // Lit as facing down, all of it; its points stay.
+    lining.facing[1] = -2.0f;
+    const Model down(b, t.root, 0, &o);
+    CHECK(down.m->key != lined.m->key);
+    const auto still = posed(down.m), faces = posed(down.m, nullptr, true);
+    uint32_t facing_down = 0;
+    for (size_t k = 0; k < still.size(); ++k)
+        facing_down += distance(faces[k], {0, -1, 0}) < 1e-3f ? 1u : 0u;
+    CHECK(facing_down >= n);
+    float moved = 0.0f;
+    for (size_t k = 0; k < still.size(); ++k) {
+        float nearest = 1e9f;
+        for (const P& q : rest)
+            nearest = std::fmin(nearest, distance(still[k], q));
+        moved = std::fmax(moved, nearest);
+    }
+    CHECK(moved < 1e-5f);
+    sl_ninja_model* none_made = nullptr;
+    const sl_ninja_smooth_lining bad[4] = {{99, 0.1f, {}}, {0, 0.0f, {}}, {0, NAN, {}}, {0, 0.1f, {0, NAN, 0}}};
+    for (const sl_ninja_smooth_lining& l : bad) {
+        o.linings = &l;
+        CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), t.root, 0, &o, &none_made), SL_ERROR_INVALID_ARGUMENT);
+    }
+    const sl_ninja_smooth_lining twice[2] = {{0, 0.1f, {}}, {1, 0.1f, {}}};
+    o.linings = twice;
+    o.lining_count = 2;
+    CHECK_EQ(sl_ninja_compile_chunk_smooth(b.src(), t.root, 0, &o, &none_made), SL_ERROR_INVALID_ARGUMENT);
+}
+
 TEST_CASE("kit ninja smooth: rounded texture coordinates keep their seams and stay in the picture") {
     Built b;
     Image& im = b.image;

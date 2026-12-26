@@ -1500,8 +1500,14 @@ sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t 
         !(smooth->cage_amount <= 1.0f) || smooth->max_joints < 1 || smooth->max_joints > 32 ||
         !(smooth->sharp_angle >= 0.0f) || !(smooth->sharp_angle <= 360.0f) || smooth->sharp_faces > 1 ||
         smooth->smooth_texcoords > 1 || (smooth->crisp_edge_count != 0 && !smooth->crisp_edges) ||
-        (smooth->piece_count != 0 && !smooth->pieces) || (smooth->move_count != 0 && !smooth->moves))
+        (smooth->piece_count != 0 && !smooth->pieces) || (smooth->move_count != 0 && !smooth->moves) ||
+        (smooth->lining_count != 0 && !smooth->linings))
         return SL_ERROR_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < smooth->lining_count; ++i)
+        if (!(smooth->linings[i].depth > 0.0f) || !std::isfinite(smooth->linings[i].depth) ||
+            !std::isfinite(smooth->linings[i].facing[0]) || !std::isfinite(smooth->linings[i].facing[1]) ||
+            !std::isfinite(smooth->linings[i].facing[2]))
+            return SL_ERROR_INVALID_ARGUMENT;
     for (uint32_t i = 0; i < smooth->move_count; ++i)
         for (float c : smooth->moves[i].by)
             if (!std::isfinite(c))

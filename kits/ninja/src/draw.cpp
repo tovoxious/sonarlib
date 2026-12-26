@@ -6,6 +6,7 @@
 // alpha test, through one material per distinct state. Joints take the console's eye-space matrices to core's world.
 #include "draw.hpp"
 #include "morph.hpp"
+#include "smooth.hpp"
 
 #include <sonar/base/memory.hpp>
 #include <sonar/base/sized.h>
@@ -86,6 +87,8 @@ void apply_swap(const Swap& swap, sl_combiner_desc& c) {
     c.stages[0].ras_swap = 1;
     c.stages[0].tex_swap = 2;
 }
+
+constexpr uint8_t cutout_reference = 0x9F; // past the middle, as the texels that are not there are black
 
 // The combiner and material a key draws with: GXInit's state where Ginja sets none.
 void describe(const Key& k, sl_combiner_desc& c, sl_material_desc& m) {
@@ -406,7 +409,7 @@ void simulate(const sl_ninja_model& m, const sl_ninja_chunk_desc& d, const uint3
         const bool cmpr = info && info->format == SL_GX_TF_CMPR;
         const bool alpha_flag = info && (info->flags & SL_NINJA_TEXTURE_ALPHA);
         const bool ua = (flags & ua_flag) != 0;
-        bool blended_mark = false, opaque_mark = false, early = false, write = false;
+        bool blended_mark = false, opaque_mark = false, early = false, write = false, cutout = false;
         if (s.path == Path::plain) {
             write = false; // late, no writes, the reference kept
         } else if (ua) {
@@ -415,6 +418,7 @@ void simulate(const sl_ninja_model& m, const sl_ninja_chunk_desc& d, const uint3
             blended_mark = true;
             if (opaque && reason && src == 4 && dst == 5) { // GX_BL_SRCALPHA, GX_BL_INVSRCALPHA
                 write = true;
+                cutout = cmpr && (m.flags & smoothed_flag);
                 reference = d.flags & SL_NINJA_DRAW_ALPHA_REFERENCE_ZERO ? 0 : d.alpha_reference;
             } else if ((d.flags & SL_NINJA_DRAW_BLEND_DEPTH) && !shadow) {
                 write = true;
@@ -475,6 +479,14 @@ void simulate(const sl_ninja_model& m, const sl_ninja_chunk_desc& d, const uint3
             material_register(d, h.material, st.material);
         else
             std::memcpy(st.material, d.start.material, 4);
+        // A rounded model's edge that is there or not there, as a CMPR texel is, and only filtered in between: cut
+        // where it is mostly there. Blended, it would write depth where it hardly shows, and hide what the model draws
+        // behind it after it.
+        if (cutout && !shadow && st.material[3] == 255) {
+            k.blend = false;
+            k.src = k.dst = 0;
+            k.reference = cutout_reference;
+        }
         st.texture = texture;
         st.wrap_s = s.texture >= 0 ? h.wrap_s : d.start.wrap_s;
         st.wrap_t = s.texture >= 0 ? h.wrap_t : d.start.wrap_t;
