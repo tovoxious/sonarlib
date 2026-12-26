@@ -6,6 +6,7 @@
 // in its writer's space, or is left to the CPU.
 #include "compile.hpp"
 #include "read.hpp"
+#include "smooth.hpp"
 #include "walk.hpp"
 
 #include <sonar/base/hash.hpp>
@@ -127,7 +128,8 @@ static_assert(sizeof(TermsVertex) == 36);
 
 class Compiler {
   public:
-    Compiler(const sl_ninja_source& source, sl_ninja_model& model) : source_(source), read_(source), m_(model) {}
+    Compiler(const sl_ninja_source& source, sl_ninja_model& model, const sl_ninja_smooth* smooth)
+        : source_(source), read_(source), m_(model), smooth_(smooth) {}
 
     sl_result run(uint32_t address);
 
@@ -159,6 +161,7 @@ class Compiler {
     const sl_ninja_source& source_;
     const Reader read_;
     sl_ninja_model& m_;
+    const sl_ninja_smooth* const smooth_; // NULL: the surface as the lists give it
     bool failed_ = false;
 
     // The draw's state, as the console's globals hold it through one tree.
@@ -697,7 +700,7 @@ bool Compiler::build() {
     m_.joint_count = count;
     if (needs_view_)
         m_.view_joint = m_.joint_count++;
-    if (!make_sections() || !make_chunk_mesh(m_))
+    if (!make_sections() || (smooth_ && smooth_model(m_, *smooth_) == Smoothed::out_of_memory) || !make_chunk_mesh(m_))
         return false;
     m_.reads.reset();
     m_.runs.reset();
@@ -1454,8 +1457,8 @@ sl_ninja_model::~sl_ninja_model() {
 
 using sonar::ninja::Compiler;
 
-sl_result sl_ninja_compile_chunk(const sl_ninja_source* source, uint32_t address, uint32_t flags,
-                                 sl_ninja_model** out) {
+static sl_result compile_chunk(const sl_ninja_source* source, uint32_t address, uint32_t flags,
+                               const sl_ninja_smooth* smooth, sl_ninja_model** out) {
     if (!out)
         return SL_ERROR_INVALID_ARGUMENT;
     *out = nullptr;
@@ -1468,13 +1471,31 @@ sl_result sl_ninja_compile_chunk(const sl_ninja_source* source, uint32_t address
         return SL_ERROR_OUT_OF_MEMORY;
     model->flags = flags;
     model->counts.struct_size = sizeof model->counts;
-    const sl_result r = Compiler(*source, *model).run(address);
+    const sl_result r = Compiler(*source, *model, smooth).run(address);
     if (r != SL_OK) {
         sonar::mem_delete(model);
         return r;
     }
     *out = model;
     return SL_OK;
+}
+
+sl_result sl_ninja_compile_chunk(const sl_ninja_source* source, uint32_t address, uint32_t flags,
+                                 sl_ninja_model** out) {
+    return compile_chunk(source, address, flags, nullptr, out);
+}
+
+sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t address, uint32_t flags,
+                                        const sl_ninja_smooth* smooth, sl_ninja_model** out) {
+    if (out)
+        *out = nullptr;
+    sl_ninja_smooth scratch;
+    if (!smooth || !(smooth = SL_SIZED_READ(sl_ninja_smooth, smooth, &scratch)) || smooth->steps < 1 ||
+        smooth->steps > 3 || smooth->cage_passes > 16 || !(smooth->cage_amount >= 0.0f) ||
+        !(smooth->cage_amount <= 1.0f) || smooth->max_joints < 1 || smooth->max_joints > 32 ||
+        !(smooth->sharp_angle >= 0.0f) || !(smooth->sharp_angle <= 360.0f) || smooth->sharp_faces > 1)
+        return SL_ERROR_INVALID_ARGUMENT;
+    return compile_chunk(source, address, flags, smooth, out);
 }
 
 void sl_ninja_model_release(sl_ninja_model* model) {

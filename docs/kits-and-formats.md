@@ -349,7 +349,8 @@ serves the bytes at a 32-bit console address.
 A tree compiles once into one core model: `sl_ninja_compile_chunk` runs its chunk models as Ninja's draw runs them,
 vertex cache included, and `sl_ninja_compile_ginja` follows each draw of its Ginja models once. A vertex one node wrote
 stays in that node's space, so a pose is the nodes' matrices and nothing more, and a vertex that several weighted
-writes sum is drawn by core's mesh terms as the console's same sum. `SL_NINJA_COMPILE_ALL_NODES` compiles hidden nodes
+writes sum is drawn by core's mesh terms as the console's same sum. `sl_ninja_compile_chunk_smooth` also
+rounds the surface off by Loop subdivision, with pointed corners kept when asked. `SL_NINJA_COMPILE_ALL_NODES` compiles hidden nodes
 too, for a game that hides nodes frame by frame. `sl_ninja_model_write` writes a compiled model as bytes an importer
 keeps, the same on every host, and `sl_ninja_model_read` makes it again at load; bytes of another compile version
 return `SL_ERROR_VERSION_MISMATCH`, and the importer compiles again. An `sl_ninja_bindings` table then finds a model by

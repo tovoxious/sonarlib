@@ -7,6 +7,7 @@
 // writes each draw (draw.cpp). The core meshes are the base's, laid out as the compile lays them out
 // (make_chunk_core), with a morph target per key, which core draws at the draw's weights.
 #include "morph.hpp"
+#include "smooth.hpp"
 
 #include <sonar/base/memory.hpp>
 #include <sonar/base/sized.h>
@@ -295,8 +296,8 @@ sl_result sl_ninja_morph_create(const sl_ninja_morph_desc* desc, sl_ninja_morph*
     if (!desc || !(desc = SL_SIZED_READ(sl_ninja_morph_desc, desc, &scratch)))
         return SL_ERROR_INVALID_ARGUMENT;
     const sl_ninja_model* base = desc->base;
-    if (!base || base->ginja || !desc->keys || desc->key_count == 0 || desc->key_count > SL_MESH_MAX_MORPH_TARGETS ||
-        (desc->flags & ~SL_NINJA_MORPH_NORMALIZE) != 0)
+    if (!base || base->ginja || (base->flags & smoothed_flag) || !desc->keys || desc->key_count == 0 ||
+        desc->key_count > SL_MESH_MAX_MORPH_TARGETS || (desc->flags & ~SL_NINJA_MORPH_NORMALIZE) != 0)
         return SL_ERROR_INVALID_ARGUMENT;
     for (uint32_t k = 0; k < desc->key_count; ++k) {
         const sl_ninja_model* key = desc->keys[k];

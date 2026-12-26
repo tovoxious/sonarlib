@@ -453,6 +453,31 @@ typedef struct sl_ninja_model_counts {
 SL_API sl_result sl_ninja_compile_chunk(const sl_ninja_source* source, uint32_t address, uint32_t flags,
                                         sl_ninja_model** out);
 
+/** How sl_ninja_compile_chunk_smooth rounds a model off. */
+typedef struct sl_ninja_smooth {
+    uint32_t struct_size; /**< sizeof(sl_ninja_smooth) */
+    uint32_t steps;       /**< subdivisions, 1 to 3: each makes 4 triangles of 1 */
+    uint32_t cage_passes; /**< 0 to 16: how often the corners are pushed out first, so that the rounded shape keeps the
+                               original's size */
+    float cage_amount;    /**< how far each pass pushes, 0 to 1 */
+    uint32_t max_joints;  /**< the most nodes one vertex follows, 1 to 32: the strongest are kept */
+    float sharp_angle; /**< 0 to 360: a corner with less than this many degrees of surface around it, such as a claw's
+                            tip, stays where it is; flat surface has 360. 0 keeps none */
+    uint32_t sharp_faces; /**< 1: the triangles that meet at such a corner stay as they are, a whole claw; 0: they round
+                             off */
+} sl_ninja_smooth;
+
+/** sl_ninja_compile_chunk of a tree whose surface is then rounded off by Loop subdivision, its corners welded across
+    strips, sections and nodes where they meet in the rest pose. Each new vertex is a weighted sum of the original
+    corners', so it moves with the same nodes, and a pose is still the nodes' matrices and nothing more. Texture
+    coordinates and colours are split in the middle; normals are the rounded surface's. Hidden nodes' sections and the
+    CPU's are left as they are. The key takes the options in. A tree with nothing to round, or with a vertex that is
+    not wholly its nodes', compiles as sl_ninja_compile_chunk compiles it, key included.
+    A rounded model has no console vertices to compare: sl_ninja_model_check_skin checks none of its vertices, and a
+    morph or a shape refuses it. */
+SL_API sl_result sl_ninja_compile_chunk_smooth(const sl_ninja_source* source, uint32_t address, uint32_t flags,
+                                               const sl_ninja_smooth* smooth, sl_ninja_model** out);
+
 /** Releases a model and its core resources. NULL is ignored. Game thread. */
 SL_API void sl_ninja_model_release(sl_ninja_model* model);
 

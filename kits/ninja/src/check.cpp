@@ -3,6 +3,7 @@
 // sets (joint_world), against the console's sum of its cache entry's writes (evaluate), both in eye space.
 #include "compile.hpp"
 #include "draw.hpp"
+#include "smooth.hpp"
 
 #include <sonar/base/sized.h>
 #include <sonar/base/vector.hpp>
@@ -46,7 +47,7 @@ sl_result sl_ninja_model_check_skin(const sl_ninja_model* model, const sl_mat34*
     for (uint32_t j = 0; j < model->joint_count; ++j)
         joints[j] = joint_world(*model, matrices, inverse, j);
     for (const Section& s : model->sections) {
-        if (s.bits & strip_cpu)
+        if ((s.bits & strip_cpu) || (model->flags & smoothed_flag)) // rounded: no console vertex to check
             continue;
         const bool normal = needs_normal(s.path, s.bits);
         for (uint32_t i = 0; i < s.vertex_count; ++i) {

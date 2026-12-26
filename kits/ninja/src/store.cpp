@@ -15,6 +15,7 @@
 // resources.
 #include "compile.hpp"
 #include "ginja.hpp"
+#include "smooth.hpp"
 
 #include <sonar/base/memory.hpp>
 
@@ -945,7 +946,8 @@ sl_result model_read_from_in(sonar::ninja::In& in, size_t size, void (*release_r
     }
     const uint32_t total = in.u32(), kind = in.u32(), flags = in.u32(), reserved = in.u32();
     const uint64_t key = in.u64();
-    if (!in.ok() || total != size || kind > kind_ginja || (flags & ~compile_flags) != 0 || reserved != 0) {
+    if (!in.ok() || total != size || kind > kind_ginja ||
+        (flags & ~(compile_flags | (kind == kind_chunk ? smoothed_flag : 0u))) != 0 || reserved != 0) {
         do_release();
         return SL_ERROR_IO;
     }
