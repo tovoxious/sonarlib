@@ -1,5 +1,10 @@
 # sonarlib
 
+> **This is a fork.** The branch `rtr` adds rounded models and a short coat of fur to the Ninja kit
+> (`sl_ninja_compile_chunk_smooth`), for the experimental PC version of
+> [Return to Ragol](https://github.com/tovoxious/return-to-ragol). Everything else is
+> [team-osp's sonarlib](https://github.com/team-osp/sonarlib). Claude (Anthropic's AI) helped write what this fork adds.
+
 > **Early development.** sonarlib is at 0.x and under active development. HIGHLY EXPERIMENTAL for now. The API and ABI are not stable and change as
 > needed, with no compatibility promise before 1.0.
 
