@@ -93,6 +93,7 @@ class Overlay {
     sl_result add_drop_handler(const sl_ui_drop_handler_desc& desc, sl_ui_drop_handler* out);
     sl_result remove_drop_handler(sl_ui_drop_handler handler);
     void set_save_store(sl_save_store store) { saves_page_.set_store(store); }
+    void set_save_change_callback(sl_ui_save_change_fn fn, void* user) { saves_page_.set_change_callback(fn, user); }
 
     void set_renderer(Renderer* renderer) { render_.set_renderer(renderer); }
     Renderer* renderer() const { return render_.renderer(); }
@@ -192,6 +193,7 @@ class Overlay {
     Page* find(uint32_t id) const;
     PageSection* find_section(uint32_t id) const;
     bool has_page_sections(uint32_t page_id) const;
+    bool page_body_replaced(uint32_t page_id) const;
 
     // The pages.
     void refresh_settings();
@@ -216,6 +218,8 @@ class Overlay {
     void drop_act(uint32_t index);
     void flush_page_notices();
     void apply_theme();
+    void apply_opacity();
+    void sync_opacity();
     bool write_sheet(Page& page);
     void reset_page(Page& page);
 
@@ -388,10 +392,12 @@ class Overlay {
     Rml::Context* context_ = nullptr;
     Rml::ElementDocument* document_ = nullptr;
     sl_setting effects_{}; // sonar.ui.effects
+    sl_setting opacity_{}; // sonar.ui.opacity
     sl_setting hud_{};     // sonar.ui.hud
     sl_setting toasts_{};  // sonar.ui.toasts
     sl_setting pos_x_{};   // sonar.ui.pos_x (-1: centered)
     sl_setting pos_y_{};   // sonar.ui.pos_y (-1: centered)
+    int64_t applied_opacity_ = -1;
     Rml::Element* body_element_ = nullptr;
     Rml::Element* rail_element_ = nullptr;
     Rml::Element* popup_element_ = nullptr;

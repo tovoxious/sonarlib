@@ -2,6 +2,7 @@
 // The overlay: RmlUi's context and sheet, its pages, input, Undo and frames (ui/overlay.hpp).
 #include "ui/overlay.hpp"
 
+#include "fs/archive.hpp"
 #include "fs/file_system.hpp"
 #include "fs/host_io.hpp"
 #include "render/render.hpp"
@@ -87,10 +88,14 @@ constexpr uint32_t ctrl_bits = 0x11, shift_bits = 0x22, alt_bits = 0x44, super_b
 // The left stick presses a direction past this much travel and releases it below the other.
 constexpr float stick_press = 0.5f, stick_release = 0.25f;
 constexpr const char* effects_key = "sonar.ui.effects";
+constexpr const char* opacity_key = "sonar.ui.opacity";
 constexpr const char* hud_key = "sonar.ui.hud";
 constexpr const char* toasts_key = "sonar.ui.toasts";
 constexpr const char* pos_x_key = "sonar.ui.pos_x";
 constexpr const char* pos_y_key = "sonar.ui.pos_y";
+// Overlay opacity range: quite transparent (25%) up to fully solid (100%), defaulting to a readable 80%.
+constexpr int64_t opacity_min = 25, opacity_max = 100, opacity_default = 80;
+constexpr const char* default_sheet_rgb = "#071326";
 // A toast's time from its start to its end: its animation's (overlay.rcss).
 constexpr double toast_seconds = 2.1;
 
@@ -184,8 +189,19 @@ constexpr Token tokens[] = {
     {"radius-mark", true, 15, nullptr, 0.45f},
 };
 constexpr uint32_t token_count = sizeof tokens / sizeof tokens[0];
+constexpr uint32_t sheet_token_index = 3;
 
 bool hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+// Formats a valid #rgb, #rrggbb or #rrggbbaa color with a new alpha byte (0..255).
+void color_with_alpha(const char* hex_color, uint8_t alpha, char (&out)[16]) {
+    if (std::strlen(hex_color) == 4) {
+        std::snprintf(out, sizeof out, "#%c%c%c%c%c%c%02x", hex_color[1], hex_color[1], hex_color[2], hex_color[2],
+                      hex_color[3], hex_color[3], static_cast<unsigned>(alpha));
+    } else {
+        std::snprintf(out, sizeof out, "#%.6s%02x", hex_color + 1, static_cast<unsigned>(alpha));
+    }
+}
 
 // #rgb, #rrggbb or #rrggbbaa.
 bool valid_color(const char* value) {
@@ -314,6 +330,23 @@ sl_result Overlay::init(const sl_ui_desc& desc) {
         if (registered != SL_OK)
             return registered;
     }
+    opacity_ = sl_settings_find(opacity_key);
+    if (!opacity_.id) {
+        sl_setting_desc setting{};
+        setting.key = opacity_key;
+        setting.type = SL_SETTING_INT;
+        setting.apply = SL_SETTING_APPLY_NOW;
+        setting.label = "Overlay opacity";
+        setting.help = "Controls how opaque the overlay panel's background is, from translucent to solid.";
+        setting.default_int = opacity_default;
+        setting.min_int = opacity_min;
+        setting.max_int = opacity_max;
+        setting.unit = "%";
+        setting.gpu_cost = SL_SETTING_COST_FREE;
+        const sl_result registered = sl_settings_register(&setting, &opacity_);
+        if (registered != SL_OK)
+            return registered;
+    }
     hud_ = sl_settings_find(hud_key);
     if (!hud_.id) {
         sl_setting_desc setting{};
@@ -404,6 +437,7 @@ sl_result Overlay::init(const sl_ui_desc& desc) {
     if (!document_)
         return SL_ERROR_OUT_OF_MEMORY;
     document_->Show(Rml::ModalFlag::None, Rml::FocusFlag::None);
+    apply_opacity();
 
     auto by_id = [&](const char* id) { return document_->GetElementById(id); };
     body_element_ = by_id("page-body");
@@ -1728,6 +1762,7 @@ sl_result Overlay::frame(const sl_ui_frame_desc& desc) {
             port_hud_shown_ = false;
             port_hud_element_->SetClass("hidden", true);
         }
+        sync_opacity();
         // Off, the sheet is drawn flat: its stream holds draws alone.
         if (set_plain() && sl_settings_get_bool(effects_))
             restarted_ = true; // the effects back: the sheet opens anew
@@ -2075,68 +2110,70 @@ bool Overlay::write_body(Page& page, bool opened) {
     if (has_sections)
         write_page_sections(page, true, opened);
     char id[sizeof Stop::id];
-    switch (page.kind) {
-    case Kind::layout: {
-        const LayoutPage& layout = layout_pages()[page.layout];
-        uint32_t at = layout_first(page.layout);
-        for (uint32_t s = 0; s < layout.section_count; ++s) {
-            const LayoutSection& section = layout.sections[s];
-            bool open = false;
-            for (uint32_t k = 0; k < section.key_count; ++k, ++at) {
-                const sl_setting setting = at < layout_settings_.size() ? layout_settings_[at] : sl_setting{0};
-                if (!shown(setting))
-                    continue;
-                if (!open) {
-                    std::snprintf(id, sizeof id, "l%u-%u", page.layout, s);
-                    open_section(body_, id, section.title);
+    if (!page_body_replaced(page.id)) {
+        switch (page.kind) {
+        case Kind::layout: {
+            const LayoutPage& layout = layout_pages()[page.layout];
+            uint32_t at = layout_first(page.layout);
+            for (uint32_t s = 0; s < layout.section_count; ++s) {
+                const LayoutSection& section = layout.sections[s];
+                bool open = false;
+                for (uint32_t k = 0; k < section.key_count; ++k, ++at) {
+                    const sl_setting setting = at < layout_settings_.size() ? layout_settings_[at] : sl_setting{0};
+                    if (!shown(setting))
+                        continue;
+                    if (!open) {
+                        std::snprintf(id, sizeof id, "l%u-%u", page.layout, s);
+                        open_section(body_, id, section.title);
+                    }
+                    std::snprintf(id, sizeof id, "s%u", setting.id);
+                    (void)write_setting(body_, setting, id, !open, snapshot_, rules_);
+                    open = true;
                 }
-                std::snprintf(id, sizeof id, "s%u", setting.id);
-                (void)write_setting(body_, setting, id, !open, snapshot_, rules_);
-                open = true;
+                if (open)
+                    close_section(body_);
+            }
+            break;
+        }
+        case Kind::other: {
+            bool open = false, first = true;
+            uint32_t section = 0;
+            for (const OtherSetting& other : other_) {
+                if (other.section[0] || !open) {
+                    if (open)
+                        close_section(body_);
+                    std::snprintf(id, sizeof id, "o%u", section++);
+                    open_section(body_, id, other.section);
+                    open = true;
+                    first = true;
+                }
+                std::snprintf(id, sizeof id, "s%u", other.setting.id);
+                if (write_setting(body_, other.setting, id, first, snapshot_, rules_))
+                    first = false;
             }
             if (open)
                 close_section(body_);
+            break;
         }
-        break;
-    }
-    case Kind::other: {
-        bool open = false, first = true;
-        uint32_t section = 0;
-        for (const OtherSetting& other : other_) {
-            if (other.section[0] || !open) {
-                if (open)
-                    close_section(body_);
-                std::snprintf(id, sizeof id, "o%u", section++);
-                open_section(body_, id, other.section);
-                open = true;
-                first = true;
-            }
-            std::snprintf(id, sizeof id, "s%u", other.setting.id);
-            if (write_setting(body_, other.setting, id, first, snapshot_, rules_))
-                first = false;
+        case Kind::players: players_page_.write(body_, snapshot_, rules_); break;
+        case Kind::items: write_items(page); break;
+        case Kind::markup: write_markup(page); break;
+        case Kind::saves:
+            saves_shown_ = true;
+            saves_page_.write(body_, opened, has_sections);
+            break;
+        case Kind::texture_packs: texture_packs_page_.write(body_, opened, snapshot_, rules_); break;
+        case Kind::mods: mods_page_.write(body_, opened); break;
+        case Kind::stats:
+            stats_page_.write(body_, *stats_, window_, has_snaps_ ? snap_counts_ : nullptr, system_.GetElapsedTime(),
+                              opened, sl_settings_get_bool(hud_) != 0);
+            break;
+        case Kind::classes:
+            classes_shown_ = true;
+            want_classes(true);
+            classes_page_.write(body_, *classes_);
+            break;
         }
-        if (open)
-            close_section(body_);
-        break;
-    }
-    case Kind::players: players_page_.write(body_, snapshot_, rules_); break;
-    case Kind::items: write_items(page); break;
-    case Kind::markup: write_markup(page); break;
-    case Kind::saves:
-        saves_shown_ = true;
-        saves_page_.write(body_, opened, has_sections);
-        break;
-    case Kind::texture_packs: texture_packs_page_.write(body_, opened, snapshot_, rules_); break;
-    case Kind::mods: mods_page_.write(body_, opened); break;
-    case Kind::stats:
-        stats_page_.write(body_, *stats_, window_, has_snaps_ ? snap_counts_ : nullptr, system_.GetElapsedTime(),
-                          opened, sl_settings_get_bool(hud_) != 0);
-        break;
-    case Kind::classes:
-        classes_shown_ = true;
-        want_classes(true);
-        classes_page_.write(body_, *classes_);
-        break;
     }
     if (has_sections)
         write_page_sections(page, false, opened);
@@ -2593,6 +2630,13 @@ bool Overlay::has_page_sections(uint32_t page_id) const {
     return false;
 }
 
+bool Overlay::page_body_replaced(uint32_t page_id) const {
+    for (uint32_t i = 0; i < section_count_; ++i)
+        if (sections_[i]->page_id == page_id && (sections_[i]->flags & SL_UI_SECTION_REPLACE) != 0)
+            return true;
+    return false;
+}
+
 sl_result Overlay::add_page(const sl_ui_page_desc& desc, sl_ui_page* out) {
     if (desc.item_count > SL_UI_MAX_PAGE_ITEMS || (desc.item_count && !desc.items))
         return SL_ERROR_INVALID_ARGUMENT;
@@ -2647,7 +2691,7 @@ sl_result Overlay::add_markup_page(const sl_ui_markup_page_desc& desc, sl_ui_pag
 }
 
 sl_result Overlay::add_page_section(sl_ui_page page_handle, const sl_ui_section_desc& desc, sl_ui_section* out) {
-    if (!desc.write || (desc.flags & ~SL_UI_SECTION_BEFORE) || !find(page_handle.id))
+    if (!desc.write || (desc.flags & ~(SL_UI_SECTION_BEFORE | SL_UI_SECTION_REPLACE)) || !find(page_handle.id))
         return SL_ERROR_INVALID_ARGUMENT;
     if (building_ || section_count_ == SL_UI_MAX_PAGE_SECTIONS)
         return SL_ERROR_BUSY;
@@ -2826,6 +2870,8 @@ void Overlay::apply_theme() {
     if (!document_)
         return;
     for (uint32_t i = 0; i < token_count; ++i) {
+        if (i == sheet_token_index)
+            continue;
         const Token& token = tokens[i];
         char property[32], value[32];
         std::snprintf(property, sizeof property, "--%s", token.name);
@@ -2849,6 +2895,38 @@ void Overlay::apply_theme() {
         else
             document_->RemoveProperty(property);
     }
+    apply_opacity();
+}
+
+void Overlay::apply_opacity() {
+    if (!document_)
+        return;
+    const int64_t pct =
+        opacity_.id ? std::clamp(sl_settings_get_int(opacity_), opacity_min, opacity_max) : opacity_default;
+    applied_opacity_ = pct;
+    const double factor = static_cast<double>(pct) / 100.0;
+    const auto sheet_alpha = static_cast<uint8_t>(std::lround(factor * 255.0));
+    const auto bar_alpha = static_cast<uint8_t>(std::lround(factor * 85.0));
+    const auto rail_alpha = static_cast<uint8_t>(std::lround(factor * 56.0));
+    const auto details_alpha = static_cast<uint8_t>(std::lround(factor * 40.0));
+    const char* base = !tokens_[sheet_token_index].empty() ? tokens_[sheet_token_index].c_str() : default_sheet_rgb;
+    char value[16];
+    color_with_alpha(base, sheet_alpha, value);
+    (void)document_->SetProperty("--sheet", value);
+    std::snprintf(value, sizeof value, "#040d1c%02x", static_cast<unsigned>(bar_alpha));
+    (void)document_->SetProperty("--sheet-bar", value);
+    std::snprintf(value, sizeof value, "#040d1c%02x", static_cast<unsigned>(rail_alpha));
+    (void)document_->SetProperty("--sheet-rail", value);
+    std::snprintf(value, sizeof value, "#040d1c%02x", static_cast<unsigned>(details_alpha));
+    (void)document_->SetProperty("--sheet-details", value);
+}
+
+void Overlay::sync_opacity() {
+    if (!opacity_.id)
+        return;
+    const int64_t pct = std::clamp(sl_settings_get_int(opacity_), opacity_min, opacity_max);
+    if (pct != applied_opacity_)
+        apply_opacity();
 }
 
 sl_result Overlay::set_stylesheet(const char* rcss) {
@@ -3100,6 +3178,8 @@ sl_result Overlay::remove_drop_handler(sl_ui_drop_handler handle) {
 }
 
 void Overlay::flush_page_notices() {
+    texture_packs_page_.poll_archive();
+    mods_page_.poll_archive();
     bool warn = false;
     {
         char notice[SavesPage::notice_size];
@@ -3202,7 +3282,7 @@ void Overlay::handle_drop_file(const char* raw_path) {
                               "Detected both mod files and textures. Choose how to load this folder:");
             add_option(0, "builtin-mod", "Add as Mod", true);
             add_option(0, "builtin-texpack", "Add as Texture Pack", false);
-        } else {
+        } else if (drop.option_count == 0) {
             if (!drop.summary[0])
                 std::snprintf(drop.summary, sizeof drop.summary,
                               "Folder dropped. Choose whether to load it as a Texture Pack or a Mod:");
@@ -3215,16 +3295,37 @@ void Overlay::handle_drop_file(const char* raw_path) {
                           "Sonarlib save container (.slsave). Existing saves will not be overwritten until you "
                           "confirm.");
         add_option(0, "builtin-slsave", "Open in Saves Importer", true);
+    } else if (fs::is_archive_path(sv)) {
+        fs::ArchiveHint hint;
+        fs::inspect_archive(drop.path, hint);
+        if (hint.inspected && hint.looks_mod && !hint.looks_texture_pack) {
+            if (!drop.summary[0])
+                std::snprintf(drop.summary, sizeof drop.summary,
+                              "Archive with mod files (mod.toml / files/). Extracts automatically into your mods "
+                              "folder without modifying the archive.");
+            add_option(0, "builtin-archive-mod", "Extract & Install as Mod", true);
+            add_option(0, "builtin-archive-texpack", "Extract & Install as Texture Pack", false);
+        } else if (hint.inspected && hint.looks_texture_pack && !hint.looks_mod) {
+            if (!drop.summary[0])
+                std::snprintf(drop.summary, sizeof drop.summary,
+                              "Archive with Dolphin textures (tex1_*.png / .dds). Extracts automatically into your "
+                              "textures folder without modifying the archive.");
+            add_option(0, "builtin-archive-texpack", "Extract & Install as Texture Pack", true);
+            add_option(0, "builtin-archive-mod", "Extract & Install as Mod", false);
+        } else {
+            if (!drop.summary[0])
+                std::snprintf(drop.summary, sizeof drop.summary,
+                              "Archive file (.7z / .zip / .tar). Extracts automatically into your textures or mods "
+                              "folder without modifying the archive:");
+            add_option(0, "builtin-archive-texpack", "Extract & Install as Texture Pack", true);
+            add_option(0, "builtin-archive-mod", "Extract & Install as Mod", false);
+        }
     }
 
     if (drop.option_count == 0) {
-        if (drop_ends_with_ci(sv, ".zip") || drop_ends_with_ci(sv, ".7z") || drop_ends_with_ci(sv, ".rar") ||
-            drop_ends_with_ci(sv, ".tar") || drop_ends_with_ci(sv, ".gz") || drop_ends_with_ci(sv, ".xz"))
-            toast("Extract archive files first, then drop the folder or save file inside.", true);
-        else
-            toast("Unsupported file. Drop a texture pack/mod folder or a save file (.slsave, .raw, .gcp, .gci, .gcs, "
-                  ".sav).",
-                  true);
+        toast("Unsupported file. Drop a texture pack/mod folder or archive (.7z, .zip, .tar), or a save file "
+              "(.slsave, .raw, .gcp, .gci, .gcs, .sav).",
+              true);
         return;
     }
 
@@ -3281,6 +3382,16 @@ void Overlay::drop_act(uint32_t index) {
             if (const sl_ui_page p = find_page("Mods"); p.id)
                 (void)select_page(p);
             (void)mods_page_.add_folder(path);
+            flush_page_notices();
+        } else if (std::strcmp(chosen.id, "builtin-archive-texpack") == 0) {
+            if (const sl_ui_page p = find_page("Texture Packs"); p.id)
+                (void)select_page(p);
+            (void)texture_packs_page_.add_archive(path);
+            flush_page_notices();
+        } else if (std::strcmp(chosen.id, "builtin-archive-mod") == 0) {
+            if (const sl_ui_page p = find_page("Mods"); p.id)
+                (void)select_page(p);
+            (void)mods_page_.add_archive(path);
             flush_page_notices();
         } else if (std::strcmp(chosen.id, "builtin-slsave") == 0) {
             if (const sl_ui_page p = find_page("Saves"); p.id)

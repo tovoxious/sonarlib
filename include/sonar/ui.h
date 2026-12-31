@@ -213,6 +213,14 @@ SL_API sl_result sl_ui_select_page(sl_ui_page page);
     Main thread. */
 SL_API sl_result sl_ui_set_save_store(sl_save_store store);
 
+/** Called on the main thread when the overlay's Saves page modifies a save in `store` (import, backup restore, or
+    remove), so kits such as kits/card can reload any live memory card backed by that save. */
+typedef void (*sl_ui_save_change_fn)(void* user, sl_save_store store, const char* name);
+
+/** Registers or clears (`fn == NULL`) the callback notified when the overlay's Saves page imports, restores a backup
+    of, or removes a save. SL_ERROR_NOT_INITIALIZED while stopped. Main thread. */
+SL_API sl_result sl_ui_set_save_change_callback(sl_ui_save_change_fn fn, void* user);
+
 /** Shows a short toast notice at the bottom of the screen when Notices (`sonar.ui.toasts`) are enabled, whether the
     overlay sheet is open or closed. Does nothing for a NULL or empty string. SL_ERROR_NOT_INITIALIZED while stopped.
     Main thread. */
@@ -367,7 +375,8 @@ SL_API sl_result sl_ui_add_markup_page(const sl_ui_markup_page_desc* desc, sl_ui
 
 /** @name sl_ui_section_desc.flags */
 /** @{ */
-#define SL_UI_SECTION_BEFORE 0x1u /**< place before the page's own sections (default: after) */
+#define SL_UI_SECTION_BEFORE 0x1u  /**< place before the page's own sections (default: after) */
+#define SL_UI_SECTION_REPLACE 0x2u /**< hide the page's built-in body while this section is attached */
 /** @} */
 
 /** A markup section attached to an existing page, for sl_ui_add_page_section. */
